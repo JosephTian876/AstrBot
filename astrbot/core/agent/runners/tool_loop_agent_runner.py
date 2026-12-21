@@ -58,6 +58,10 @@ from astrbot.core.provider.entities import (
     ProviderRequest,
     ToolCallsResult,
 )
+from astrbot.core.provider.health import (
+    ProviderHealthTracker,
+    default_provider_health_tracker,
+)
 from astrbot.core.provider.modalities import (
     log_context_sanitize_stats,
     sanitize_contexts_by_modalities,
@@ -294,6 +298,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     )
     _FLOATED_TEMP_CONTEXT_CLOSE = "\n</active_turn_context_carryover>"
     _attempt_provider: Provider | None = None
+    _provider_health_tracker: ProviderHealthTracker = default_provider_health_tracker
 
     async def _complete_with_assistant_response(self, llm_resp: LLMResponse) -> None:
         """Record a plain reply and continue if accepted steering is still pending.
@@ -1258,7 +1263,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 for attempt in getattr(event, "delivery_attempts", ())
             )
 
+        if self._is_stop_requested():
+            return
         candidates = self._deduplicate_provider_candidates()
+        health_tracker = self._provider_health_tracker
+        candidates, probed_provider_ids = health_tracker.demote_cooled_down(candidates)
         total_candidates = len(candidates)
         last_exception: Exception | None = None
         last_err_response: LLMResponse | None = None
@@ -1289,6 +1298,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 )
             prev_candidate_id = candidate_id
             candidate_emitted_stream = False
+            recorded_success = False
+            probe_settled = False
             budget = RequestBudget()
             try:
                 retrying = AsyncRetrying(
@@ -1338,6 +1349,13 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                                 )
                                                 or resp.tools_call_name
                                             )
+                                            if (
+                                                candidate_emitted_stream
+                                                and not recorded_success
+                                            ):
+                                                health_tracker.record_success(candidate)
+                                                recorded_success = True
+                                                probe_settled = True
                                             yield resp
                                             continue
 
@@ -1369,6 +1387,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
                                         if resp.role != "err":
                                             self.provider = candidate
+                                            if not recorded_success:
+                                                health_tracker.record_success(candidate)
+                                                recorded_success = True
+                                                probe_settled = True
                                         self._sanitize_malformed_tool_calls(resp)
                                         yield resp
                                         return
@@ -1431,6 +1453,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         type(exc).__name__,
                     )
                     raise _ContextOverflowRetry(str(exc)) from exc
+                if health_tracker.record_failure(candidate, exc) > 0:
+                    probe_settled = True
                 last_exception = exc
                 logger.warning(
                     "Chat model request failed (provider=%s, error=%s)",
@@ -1438,6 +1462,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     type(exc).__name__,
                 )
                 continue
+            finally:
+                if not probe_settled and id(candidate) in probed_provider_ids:
+                    health_tracker.release_probe(candidate)
 
         if last_err_response:
             yield last_err_response

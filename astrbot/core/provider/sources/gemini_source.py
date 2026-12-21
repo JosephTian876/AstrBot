@@ -33,9 +33,13 @@ from astrbot.core.provider.entities import LLMResponse, TokenUsage
 from astrbot.core.provider.func_tool_manager import ToolSet
 from astrbot.core.provider.request_context import current_request, share_chat_budget
 from astrbot.core.utils.media_utils import (
+    ResolvedMediaData,
+    _prepare_model_image_sync,
     describe_media_ref,
+    detect_image_mime_type,
     is_recoverable_image_error,
     resolve_media_ref_to_base64_data,
+    resolve_model_image_limits,
 )
 from astrbot.core.utils.network_utils import is_connection_error, log_connection_failure
 
@@ -1078,6 +1082,55 @@ class ProviderGoogleGenAI(Provider):
             generation_config["thinking_config"] = thinking_config
         return types.GenerateContentConfig(**generation_config)
 
+    async def _normalize_gemini_image_bytes(
+        self,
+        raw_bytes: bytes,
+        mime_type: str,
+    ) -> tuple[bytes, str]:
+        """Transcode unsupported ``image/gif`` payloads into Gemini-compatible JPEG/PNG."""
+        is_gif = (mime_type or "").lower() == "image/gif" or raw_bytes[:6] in (
+            b"GIF87a",
+            b"GIF89a",
+        )
+        if not is_gif:
+            return raw_bytes, mime_type
+        max_size, max_bytes = resolve_model_image_limits(
+            getattr(self, "provider_settings", None)
+        )
+        converted_bytes, _is_montage = await asyncio.to_thread(
+            _prepare_model_image_sync,
+            raw_bytes,
+            max_size,
+            max_bytes=max_bytes,
+        )
+        converted_mime = (
+            detect_image_mime_type(converted_bytes, default_mime_type="image/jpeg")
+            or "image/jpeg"
+        )
+        return converted_bytes, converted_mime
+
+    async def _normalize_gemini_image_data(
+        self,
+        image_data: ResolvedMediaData,
+    ) -> ResolvedMediaData:
+        """Transcode ``image/gif`` ``ResolvedMediaData`` into a supported image MIME type."""
+        is_gif_hint = (
+            image_data.mime_type or ""
+        ).lower() == "image/gif" or image_data.base64_data.startswith("R0lGOD")
+        if not is_gif_hint:
+            return image_data
+        raw_bytes = base64.b64decode(image_data.base64_data)
+        converted_bytes, converted_mime = await self._normalize_gemini_image_bytes(
+            raw_bytes,
+            image_data.mime_type,
+        )
+        if converted_bytes is raw_bytes and converted_mime == image_data.mime_type:
+            return image_data
+        return ResolvedMediaData(
+            base64_data=base64.b64encode(converted_bytes).decode("ascii"),
+            mime_type=converted_mime,
+        )
+
     async def _prepare_conversation(self, payloads: dict) -> list[types.Content]:
         """准备 Gemini SDK 的 Content 列表"""
 
@@ -1096,6 +1149,20 @@ class ProviderGoogleGenAI(Provider):
                     media_type=media_type,
                     strict=True,
                 )
+                if image_data is None:
+                    # Strict resolution raises instead of returning None today, so
+                    # a future contract change must still skip the media rather
+                    # than fail when the data is dereferenced below.
+                    logger.warning(
+                        "Conversation payload %s is unavailable (no data): %s",
+                        media_type,
+                        describe_media_ref(url),
+                    )
+                    return None
+                raw_bytes = base64.b64decode(image_data.base64_data)
+                return await self._normalize_gemini_image_bytes(
+                    raw_bytes, image_data.mime_type
+                )
             except Exception as exc:
                 if not is_recoverable_image_error(exc):
                     raise
@@ -1108,17 +1175,6 @@ class ProviderGoogleGenAI(Provider):
                     describe_media_ref(url),
                 )
                 return None
-            if image_data is None:
-                # Strict resolution raises instead of returning None today, so
-                # a future contract change must still skip the media rather
-                # than fail when the data is dereferenced below.
-                logger.warning(
-                    "Conversation payload %s is unavailable (no data): %s",
-                    media_type,
-                    describe_media_ref(url),
-                )
-                return None
-            return base64.b64decode(image_data.base64_data), image_data.mime_type
 
         async def process_audio_url(audio_url_dict: dict) -> types.Part:
             url = audio_url_dict["url"]
@@ -2340,18 +2396,19 @@ class ProviderGoogleGenAI(Provider):
                     image_url,
                     media_type=media_type,
                 )
+                if not image_data:
+                    logger.warning(
+                        "Media preprocessing returned no data; ignoring it: %s",
+                        describe_media_ref(image_url),
+                    )
+                    return None
+                image_data = await self._normalize_gemini_image_data(image_data)
             except Exception as exc:
                 if not is_recoverable_image_error(exc):
                     raise
                 logger.warning(
                     "Media preprocessing failed (%s); ignoring it: %s",
                     type(exc).__name__,
-                    describe_media_ref(image_url),
-                )
-                return None
-            if not image_data:
-                logger.warning(
-                    "Media preprocessing returned no data; ignoring it: %s",
                     describe_media_ref(image_url),
                 )
                 return None

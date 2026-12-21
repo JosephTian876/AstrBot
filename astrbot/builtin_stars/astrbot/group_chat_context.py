@@ -1,9 +1,11 @@
 import datetime
 import json
+import os
 import random
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
+from pathlib import Path
 
 from astrbot import logger
 from astrbot.api import star
@@ -25,6 +27,11 @@ from astrbot.api.platform import MessageType
 from astrbot.api.provider import Provider, ProviderRequest
 from astrbot.core.agent.message import TextPart
 from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+from astrbot.core.utils.media_utils import (
+    prepare_model_image,
+    resolve_model_image_limits,
+)
 
 """
 Group chat context awareness.
@@ -92,6 +99,8 @@ class GroupChatContext:
         image_url: str,
         image_caption_provider_id: str,
         image_caption_prompt: str,
+        *,
+        umo: str | None = None,
     ) -> str:
         if not image_caption_provider_id:
             provider = await self.context.get_using_provider_async()
@@ -101,15 +110,54 @@ class GroupChatContext:
                 raise Exception(f"没有找到 ID 为 {image_caption_provider_id} 的提供商")
         if not isinstance(provider, Provider):
             raise Exception(f"提供商类型错误({type(provider)})，无法获取图片描述")
-        # Passive group image captioning is best-effort; fail fast on errors.
-        response = await provider.text_chat(
-            prompt=image_caption_prompt,
-            session_id=uuid.uuid4().hex,
-            image_urls=[image_url],
-            persist=False,
-            request_max_retries=1,
-        )
-        return response.completion_text
+        # Normalize animated/oversized images (e.g. QQ GIFs) into compliant model
+        # previews before captioning so providers rejecting image/gif succeed.
+        caption_image_ref = image_url
+        temp_preview_path: str | None = None
+        try:
+            config = None
+            get_config = getattr(self.context, "get_config", None)
+            if callable(get_config):
+                try:
+                    config = get_config(umo=umo)
+                except TypeError:
+                    try:
+                        config = get_config()
+                    except TypeError:
+                        config = None
+            max_size, max_bytes = resolve_model_image_limits(config)
+            try:
+                prepared = await prepare_model_image(
+                    image_url,
+                    max_size=max_size,
+                    output_dir=Path(get_astrbot_temp_path()),
+                    max_bytes=max_bytes,
+                )
+            except Exception as e:
+                logger.debug(
+                    f"group_chat_context: image pre-normalization failed, using original ref: {e}"
+                )
+                prepared = None
+            if prepared is not None:
+                prepared_path, _is_montage, needs_cleanup, _orig = prepared
+                caption_image_ref = prepared_path
+                if needs_cleanup:
+                    temp_preview_path = prepared_path
+            # Passive group image captioning is best-effort; fail fast on errors.
+            response = await provider.text_chat(
+                prompt=image_caption_prompt,
+                session_id=uuid.uuid4().hex,
+                image_urls=[caption_image_ref],
+                persist=False,
+                request_max_retries=1,
+            )
+            return response.completion_text
+        finally:
+            if temp_preview_path:
+                try:
+                    os.unlink(temp_preview_path)
+                except OSError:
+                    pass
 
     async def need_active_reply(self, event: AstrMessageEvent) -> bool:
         cfg = self.cfg(event)
@@ -244,10 +292,12 @@ class GroupChatContext:
                             url,
                             cfg["image_caption_provider_id"],
                             cfg["image_caption_prompt"],
+                            umo=event.unified_msg_origin,
                         )
                         parts.append(f" [Image: {caption}]")
                     except Exception as e:
                         logger.error(f"获取图片描述失败: {e}")
+                        parts.append(" [Image]")
                 else:
                     parts.append(" [Image]")
             elif isinstance(comp, Json):

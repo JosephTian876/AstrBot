@@ -757,3 +757,297 @@ async def test_stream_inter_chunk_stall_and_steady_stream_behavior():
     assert runner3.final_llm_resp is not None
     assert runner3.final_llm_resp.role == "assistant"
     assert runner3.final_llm_resp.completion_text == "done"
+
+
+def test_provider_health_tracker_demotes_backs_off_probes_and_resets():
+    """ProviderHealthTracker demotes stalled primaries, isolates half-open probes, and ignores 400s."""
+    from astrbot.core.provider.health import ProviderHealthTracker
+
+    tracker = ProviderHealthTracker(
+        max_cooldown_seconds=600.0, probe_lease_seconds=30.0
+    )
+    p1 = SimpleNamespace(
+        provider_config={"id": "sta1n/primary", "provider_stall_cooldown_seconds": 180}
+    )
+    p2 = SimpleNamespace(
+        provider_config={"id": "sta1n/asp", "provider_stall_cooldown_seconds": 180}
+    )
+
+    # HTTP 400 client error must NEVER open cooldown
+    err_400 = SimpleNamespace(status_code=400)
+    assert tracker.record_failure(p1, RuntimeError("bad request"), now=100.0) == 0.0
+    bad_req = type("ClientErr", (Exception,), {"status_code": 400})()
+    assert tracker.record_failure(p1, bad_req, now=100.0) == 0.0
+    assert err_400.status_code == 400
+
+    # TimeoutError opens 180s cooldown and demotes p1 behind p2 (never drops p1!)
+    assert tracker.record_failure(p1, TimeoutError("stall"), now=100.0) == 180.0
+    ordered, probed = tracker.demote_cooled_down([p1, p2], now=150.0)
+    assert [p.provider_config["id"] for p in ordered] == ["sta1n/asp", "sta1n/primary"]
+    assert probed == set()
+
+    # After cooldown expires (t=285), exactly ONE concurrent caller probes p1
+    ordered_probe, probed1 = tracker.demote_cooled_down([p1, p2], now=285.0)
+    assert [p.provider_config["id"] for p in ordered_probe] == [
+        "sta1n/primary",
+        "sta1n/asp",
+    ]
+    assert id(p1) in probed1
+    ordered_concurrent, probed2 = tracker.demote_cooled_down([p1, p2], now=286.0)
+    assert [p.provider_config["id"] for p in ordered_concurrent] == [
+        "sta1n/asp",
+        "sta1n/primary",
+    ]
+    assert probed2 == set()
+
+    # Consecutive probe failure doubles cooldown (180 -> 360 -> capped at 600)
+    assert tracker.record_failure(p1, TimeoutError("stall2"), now=290.0) == 360.0
+    assert tracker.record_failure(p1, TimeoutError("stall3"), now=700.0) == 600.0
+
+    # Reloaded provider instance clears stale cooldown immediately
+    p1_reloaded = SimpleNamespace(
+        provider_config={"id": "sta1n/primary", "provider_stall_cooldown_seconds": 180}
+    )
+    ordered_reload, _ = tracker.demote_cooled_down([p1_reloaded, p2], now=705.0)
+    assert [p.provider_config["id"] for p in ordered_reload] == [
+        "sta1n/primary",
+        "sta1n/asp",
+    ]
+
+    # Cooldown = 0 disables demotion cleanly
+    p_off = SimpleNamespace(
+        provider_config={"id": "no-cooldown", "provider_stall_cooldown_seconds": 0}
+    )
+    assert tracker.record_failure(p_off, TimeoutError("stall"), now=800.0) == 0.0
+    ordered_off, _ = tracker.demote_cooled_down([p_off, p2], now=801.0)
+    assert [p.provider_config["id"] for p in ordered_off] == [
+        "no-cooldown",
+        "sta1n/asp",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_runner_soft_circuit_breaker_skips_stalled_primary_on_next_turn_and_keeps_last_resort():
+    """After a primary stall on Turn 1, Turn 2 routes directly to fallback; primary remains last resort."""
+    from astrbot.core.provider.health import ProviderHealthTracker
+    from astrbot.core.provider.provider import Provider
+
+    tracker = ProviderHealthTracker()
+
+    class _BaseProvider(Provider):
+        def __init__(self, cfg: dict, model: str):
+            super().__init__(cfg, {})
+            self.set_model(model)
+            self.calls = 0
+
+        def get_current_key(self) -> str:
+            return "k"
+
+        def set_key(self, key: str):
+            pass
+
+        async def get_models(self) -> list[str]:
+            return [self.get_model()]
+
+        async def text_chat(self, **_kwargs) -> LLMResponse:
+            return LLMResponse(role="assistant", completion_text="ok")
+
+    class _FlakyPrimary(_BaseProvider):
+        should_hang = True
+
+        async def text_chat_stream(self, **_kwargs):
+            self.calls += 1
+            if self.should_hang:
+                await asyncio.Future()
+            yield LLMResponse(
+                role="assistant", completion_text="from-primary", is_chunk=False
+            )
+
+    class _FallbackProvider(_BaseProvider):
+        should_fail = False
+
+        async def text_chat_stream(self, **_kwargs):
+            self.calls += 1
+            if self.should_fail:
+                raise ConnectionError("fallback down")
+            yield LLMResponse(
+                role="assistant", completion_text="from-fallback", is_chunk=False
+            )
+
+    primary = _FlakyPrimary(
+        {
+            "id": "cb-primary",
+            "stream_first_chunk_timeout": 0.06,
+            "stream_stall_timeout": 0.06,
+            "provider_stall_cooldown_seconds": 180,
+        },
+        "gemini-4-hydrogen",
+    )
+    fallback = _FallbackProvider(
+        {
+            "id": "cb-fallback",
+            "stream_first_chunk_timeout": 2.0,
+            "stream_stall_timeout": 2.0,
+        },
+        "[ASP]gemini-4-hydrogen",
+    )
+
+    # Turn 1: primary stalls -> fails over to fallback & enters cooldown
+    runner1 = ToolLoopAgentRunner()
+    runner1._provider_health_tracker = tracker
+    await runner1.reset(
+        provider=primary,
+        request=ProviderRequest(prompt="turn 1"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    _ = [r async for r in runner1.step()]
+    assert runner1.final_llm_resp is not None
+    assert runner1.final_llm_resp.completion_text == "from-fallback"
+    assert primary.calls == 1
+    assert fallback.calls == 1
+
+    # Turn 2: immediately routes to fallback with ZERO wasted wait on cooled-down primary!
+    runner2 = ToolLoopAgentRunner()
+    runner2._provider_health_tracker = tracker
+    await runner2.reset(
+        provider=primary,
+        request=ProviderRequest(prompt="turn 2"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    _ = [r async for r in runner2.step()]
+    assert runner2.final_llm_resp is not None
+    assert runner2.final_llm_resp.completion_text == "from-fallback"
+    assert primary.calls == 1
+    assert fallback.calls == 2
+
+    # Turn 3: if fallback fails, demoted primary is STILL attempted as last resort and recovers!
+    fallback.should_fail = True
+    primary.should_hang = False
+    runner3 = ToolLoopAgentRunner()
+    runner3._provider_health_tracker = tracker
+    await runner3.reset(
+        provider=primary,
+        request=ProviderRequest(prompt="turn 3"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    _ = [r async for r in runner3.step()]
+    assert runner3.final_llm_resp is not None
+    assert runner3.final_llm_resp.completion_text == "from-primary"
+    assert primary.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_gif_caption_and_gemini_normalize_transcode_animated_gif(tmp_path):
+    """Both GroupChatContext.get_image_caption and ProviderGoogleGenAI transcode animated GIFs to JPEG."""
+    import base64
+    import io
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from PIL import Image as PILImage
+
+    from astrbot.api.message_components import Image
+    from astrbot.builtin_stars.astrbot.group_chat_context import GroupChatContext
+    from astrbot.core.provider.provider import Provider
+    from astrbot.core.provider.sources.gemini_source import ProviderGoogleGenAI
+    from astrbot.core.utils.media_utils import detect_image_mime_type
+
+    # Build a real 2-frame animated GIF
+    gif_buf = io.BytesIO()
+    f1 = PILImage.new("RGB", (64, 64), (255, 0, 0))
+    f2 = PILImage.new("RGB", (64, 64), (0, 0, 255))
+    f1.save(
+        gif_buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0
+    )
+    gif_bytes = gif_buf.getvalue()
+    assert detect_image_mime_type(gif_bytes) == "image/gif"
+    gif_path = tmp_path / "anim.gif"
+    gif_path.write_bytes(gif_bytes)
+
+    # 1. GroupChatContext.get_image_caption normalizes GIF -> JPEG preview and cleans up temp file
+    seen_caption_paths: list[str] = []
+    seen_mimes: list[str | None] = []
+
+    async def fake_text_chat(prompt: str, **kwargs):
+        urls = kwargs.get("image_urls") or []
+        assert len(urls) == 1
+        seen_caption_paths.append(urls[0])
+        seen_mimes.append(detect_image_mime_type(Path(urls[0]).read_bytes()))
+        return LLMResponse(role="assistant", completion_text="红蓝切换动图")
+
+    fake_provider = MagicMock(spec=Provider, text_chat=fake_text_chat)
+    fake_ctx = MagicMock()
+    fake_ctx.get_provider_by_id.return_value = fake_provider
+    fake_ctx.get_config.return_value = {
+        "provider_settings": {
+            "image_compress_options": {"max_size": 512},
+            "model_image_max_bytes_kb": 1024,
+            "image_caption_prompt": "desc",
+        },
+        "provider_ltm_settings": {
+            "image_caption": True,
+            "image_caption_provider_id": "vision",
+            "image_caption_prompt": "desc",
+            "group_message_max_cnt": 50,
+            "active_reply": {
+                "enable": False,
+                "method": "possibility_reply",
+                "possibility_reply": 0.0,
+                "whitelist": [],
+            },
+        },
+    }
+    gcc = GroupChatContext(MagicMock(), fake_ctx)
+    caption = await gcc.get_image_caption(str(gif_path), "vision", "desc")
+    assert caption == "红蓝切换动图"
+    assert seen_mimes == ["image/jpeg"]
+    # Temporary montage file must be cleaned up automatically
+    assert not Path(seen_caption_paths[0]).exists()
+
+    # 1b. _format_message appends fallback " [Image]" when captioning raises
+    async def failing_text_chat(*_a, **_kw):
+        raise RuntimeError("vision error")
+
+    fake_ctx.get_provider_by_id.return_value = MagicMock(
+        spec=Provider, text_chat=failing_text_chat
+    )
+    fake_event = MagicMock()
+    fake_event.unified_msg_origin = "onebot:GroupMessage:123"
+    fake_event.message_obj.sender.nickname = "Tester"
+    fake_event.get_messages.return_value = [Image.fromFileSystem(str(gif_path))]
+    formatted = await gcc._format_message(fake_event, gcc.cfg(fake_event))
+    assert "[Image]" in formatted
+
+    # 2. ProviderGoogleGenAI transcodes raw image/gif data URI to image/jpeg
+    gemini = object.__new__(ProviderGoogleGenAI)
+    gemini.provider_settings = {
+        "image_compress_options": {"max_size": 512},
+        "model_image_max_bytes_kb": 1024,
+    }
+    out_bytes, out_mime = await gemini._normalize_gemini_image_bytes(
+        gif_bytes, "image/gif"
+    )
+    assert out_mime == "image/jpeg"
+    assert detect_image_mime_type(out_bytes) == "image/jpeg"
+
+    data_uri = f"data:image/gif;base64,{base64.b64encode(gif_bytes).decode('ascii')}"
+    assembled = await gemini.assemble_context("describe", image_urls=[data_uri])
+    img_parts = [
+        p
+        for p in assembled["content"]
+        if isinstance(p, dict) and p.get("type") == "image_url"
+    ]
+    assert len(img_parts) == 1
+    assert img_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
