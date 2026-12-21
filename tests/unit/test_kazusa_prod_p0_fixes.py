@@ -426,3 +426,298 @@ async def test_system_one_http_error_nested_error_and_plain_text_truncation(capl
     assert "[REDACTED]" in short_msg
     assert "sk-leak9876543210abcdef" not in short_msg
     assert "custom-secret-token-xyz" not in short_msg
+
+
+def test_deferred_tools_honors_always_load_field_and_partial_handler():
+    """Tools marked always_load (directly or on a functools.partial handler) stay wire-pinned."""
+    from functools import partial
+
+    from astrbot.core.agent.deferred_tools import DeferredToolSession
+
+    async def _recall_fn(*_a, **_kw):
+        return "ok"
+
+    _recall_fn.always_load = True  # type: ignore[attr-defined]
+
+    direct_pin = FunctionTool(
+        name="pinned_direct",
+        description="Direct always_load field",
+        parameters={"type": "object", "properties": {}},
+        always_load=True,
+    )
+    partial_pin = FunctionTool(
+        name="memory_companion_recall",
+        description="Handler partial always_load attribute",
+        parameters={"type": "object", "properties": {}},
+        handler=partial(_recall_fn, object()),
+    )
+    ordinary_tools = [
+        FunctionTool(
+            name=f"plugin_tool_{i:02d}",
+            description="Ordinary deferred tool",
+            parameters={"type": "object", "properties": {}},
+        )
+        for i in range(20)
+    ]
+
+    session = DeferredToolSession.from_tool_set(
+        ToolSet([direct_pin, partial_pin, *ordinary_tools])
+    )
+    wire_names = {t.name for t in session.wire_tool_set.tools}
+    assert "pinned_direct" in wire_names
+    assert "memory_companion_recall" in wire_names
+    assert "astrbot_tool_search" in wire_names
+    assert "astrbot_invoke_tool" in wire_names
+    assert "plugin_tool_00" in session.deferred_by_name
+    assert "memory_companion_recall" not in session.deferred_by_name
+
+
+def test_stream_chunk_timeout_resolution_clamps_long_timeout_and_honors_overrides():
+    """Streaming timeout guard caps 600s timeouts to 90s/60s, respects shorter ones, and supports 0=off."""
+    runner = ToolLoopAgentRunner()
+
+    p_long = SimpleNamespace(provider_config={"id": "sta1n", "timeout": 600})
+    assert runner._resolve_stream_chunk_timeouts(p_long) == (90.0, 60.0)
+
+    p_short = SimpleNamespace(provider_config={"id": "fast", "timeout": 30})
+    assert runner._resolve_stream_chunk_timeouts(p_short) == (30.0, 30.0)
+
+    p_custom = SimpleNamespace(
+        provider_config={
+            "id": "custom",
+            "timeout": 150,
+            "stream_first_chunk_timeout": 120,
+            "stream_stall_timeout": 45,
+        }
+    )
+    assert runner._resolve_stream_chunk_timeouts(p_custom) == (120.0, 45.0)
+
+    p_disabled = SimpleNamespace(
+        provider_config={
+            "id": "off",
+            "timeout": 600,
+            "stream_first_chunk_timeout": 0,
+            "stream_stall_timeout": 0,
+        }
+    )
+    assert runner._resolve_stream_chunk_timeouts(p_disabled) == (None, None)
+
+
+@pytest.mark.asyncio
+async def test_stream_first_chunk_timeout_cancels_hang_and_fails_over_to_fallback():
+    """A silently hanging primary stream times out cleanly, closes the stream, and fails over."""
+    from astrbot.core.provider.provider import Provider
+
+    primary_closed = False
+
+    class _BaseStreamProvider(Provider):
+        def __init__(self, cfg: dict, model: str):
+            super().__init__(cfg, {})
+            self.set_model(model)
+
+        def get_current_key(self) -> str:
+            return "test-key"
+
+        def set_key(self, key: str):
+            pass
+
+        async def get_models(self) -> list[str]:
+            return [self.get_model()]
+
+        async def text_chat(self, **_kwargs) -> LLMResponse:
+            return LLMResponse(role="assistant", completion_text="non-stream")
+
+    class _HangingPrimary(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            nonlocal primary_closed
+            try:
+                await asyncio.Future()
+                yield LLMResponse(role="assistant", completion_text="never")
+            finally:
+                primary_closed = True
+
+    class _HealthyFallback(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            yield LLMResponse(role="assistant", completion_text="hello ", is_chunk=True)
+            yield LLMResponse(
+                role="assistant", completion_text="hello world", is_chunk=False
+            )
+
+    primary = _HangingPrimary(
+        {
+            "id": "primary-hang",
+            "timeout": 600,
+            "stream_first_chunk_timeout": 0.08,
+            "stream_stall_timeout": 0.08,
+        },
+        "gemini-4-hydrogen",
+    )
+    fallback = _HealthyFallback(
+        {
+            "id": "fallback-ok",
+            "timeout": 60,
+            "stream_first_chunk_timeout": 2.0,
+            "stream_stall_timeout": 2.0,
+        },
+        "gemini-3.8-flash",
+    )
+
+    runner = ToolLoopAgentRunner()
+    req = ProviderRequest(prompt="hi")
+    await runner.reset(
+        provider=primary,
+        request=req,
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+
+    responses = [resp async for resp in runner.step()]
+
+    assert primary_closed is True
+    assert runner.final_llm_resp is not None
+    assert runner.final_llm_resp.role == "assistant"
+    assert runner.final_llm_resp.completion_text == "hello world"
+    assert runner.provider.provider_config["id"] == "fallback-ok"
+    assert (
+        any(getattr(r, "type", "") == "llm_result" for r in responses)
+        or runner.final_llm_resp.completion_text == "hello world"
+    )
+
+
+@pytest.mark.asyncio
+async def test_stream_inter_chunk_stall_and_steady_stream_behavior():
+    """Mid-stream stall fails over before visible text, errors after visible text, and steady streams succeed."""
+    from astrbot.core.provider.provider import Provider
+
+    class _BaseStreamProvider(Provider):
+        def __init__(self, cfg: dict, model: str):
+            super().__init__(cfg, {})
+            self.set_model(model)
+
+        def get_current_key(self) -> str:
+            return "test-key"
+
+        def set_key(self, key: str):
+            pass
+
+        async def get_models(self) -> list[str]:
+            return [self.get_model()]
+
+        async def text_chat(self, **_kwargs) -> LLMResponse:
+            return LLMResponse(role="assistant", completion_text="non-stream")
+
+    class _ReasoningOnlyStall(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            yield LLMResponse(
+                role="assistant",
+                reasoning_content="thinking...",
+                is_chunk=True,
+            )
+            await asyncio.Future()
+
+    class _VisibleThenStall(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            yield LLMResponse(
+                role="assistant", completion_text="partial ", is_chunk=True
+            )
+            await asyncio.Future()
+
+    class _SteadyMultiChunk(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            for idx in range(4):
+                await asyncio.sleep(0.03)
+                yield LLMResponse(
+                    role="assistant", completion_text=f"p{idx} ", is_chunk=True
+                )
+            yield LLMResponse(role="assistant", completion_text="done", is_chunk=False)
+
+    class _HealthyFallback(_BaseStreamProvider):
+        async def text_chat_stream(self, **_kwargs):
+            yield LLMResponse(
+                role="assistant", completion_text="recovered", is_chunk=False
+            )
+
+    fallback = _HealthyFallback(
+        {
+            "id": "healthy-fb",
+            "stream_first_chunk_timeout": 2.0,
+            "stream_stall_timeout": 2.0,
+        },
+        "gemini-3.8-flash",
+    )
+
+    # Case 1: reasoning-only delta followed by stall -> clean failover to fallback
+    runner1 = ToolLoopAgentRunner()
+    await runner1.reset(
+        provider=_ReasoningOnlyStall(
+            {
+                "id": "reasoning-stall",
+                "stream_first_chunk_timeout": 0.2,
+                "stream_stall_timeout": 0.08,
+            },
+            "gemini-4-hydrogen",
+        ),
+        request=ProviderRequest(prompt="hi"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    _ = [r async for r in runner1.step()]
+    assert runner1.final_llm_resp is not None
+    assert runner1.final_llm_resp.role == "assistant"
+    assert runner1.final_llm_resp.completion_text == "recovered"
+    assert runner1.provider.provider_config["id"] == "healthy-fb"
+
+    # Case 2: visible text emitted followed by stall -> clean interrupted error (never hangs!)
+    runner2 = ToolLoopAgentRunner()
+    await runner2.reset(
+        provider=_VisibleThenStall(
+            {
+                "id": "visible-stall",
+                "stream_first_chunk_timeout": 0.2,
+                "stream_stall_timeout": 0.08,
+            },
+            "gemini-4-hydrogen",
+        ),
+        request=ProviderRequest(prompt="hi"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    out2 = [r async for r in runner2.step()]
+    err_text = (
+        runner2.final_llm_resp.completion_text
+        if runner2.final_llm_resp is not None
+        else " ".join(str(getattr(r, "data", "")) for r in out2)
+    )
+    assert "interrupted" in (err_text or "").lower()
+
+    # Case 3: steady stream exceeding single stall interval in total duration completes cleanly
+    runner3 = ToolLoopAgentRunner()
+    await runner3.reset(
+        provider=_SteadyMultiChunk(
+            {
+                "id": "steady-ok",
+                "stream_first_chunk_timeout": 0.2,
+                "stream_stall_timeout": 0.09,
+            },
+            "gemini-4-hydrogen",
+        ),
+        request=ProviderRequest(prompt="hi"),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=True,
+        fallback_providers=[fallback],
+    )
+    _ = [r async for r in runner3.step()]
+    assert runner3.final_llm_resp is not None
+    assert runner3.final_llm_resp.role == "assistant"
+    assert runner3.final_llm_resp.completion_text == "done"

@@ -2,6 +2,7 @@ import asyncio
 import copy
 import inspect
 import json
+import math
 import time
 import typing as T
 import uuid
@@ -186,6 +187,10 @@ def _is_context_overflow_error(
     return any(marker in text for marker in _CONTEXT_OVERFLOW_MARKERS)
 
 
+class _OperationTimeoutError(TimeoutError):
+    """Internal sentinel raised when ``_await_or_stop`` exceeds its deadline."""
+
+
 ToolExecutorResultT = T.TypeVar("ToolExecutorResultT")
 AwaitableResultT = T.TypeVar("AwaitableResultT")
 
@@ -197,6 +202,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
     EMPTY_OUTPUT_RETRY_WAIT_MIN_S = 1
     EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 4
+    DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_S = 90.0
+    DEFAULT_STREAM_STALL_TIMEOUT_S = 60.0
     SUSPECT_USAGE_WARN_INTERVAL_S = 300.0
     SUSPECT_USAGE_WARN_CACHE_MAX = 256
     _suspect_usage_warn_at: T.ClassVar[dict[tuple[str, str], float]] = {}
@@ -696,23 +703,83 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             preview = preview[:next_len]
         return preview
 
+    @staticmethod
+    def _parse_optional_timeout(raw: object) -> tuple[bool, float | None]:
+        """Parse an optional timeout config value.
+
+        Returns ``(is_configured, timeout_seconds)``. Non-positive finite values
+        explicitly disable the watchdog ``(True, None)``; unset/invalid values
+        return ``(False, None)``.
+        """
+        if raw is None or isinstance(raw, bool):
+            return False, None
+        if isinstance(raw, str) and not raw.strip():
+            return False, None
+        try:
+            value = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False, None
+        if not math.isfinite(value):
+            return False, None
+        if value <= 0:
+            return True, None
+        return True, value
+
+    def _resolve_stream_chunk_timeouts(
+        self,
+        provider: Provider,
+    ) -> tuple[float | None, float | None]:
+        """Resolve ``(first_chunk_timeout, inter_chunk_stall_timeout)`` in seconds."""
+        cfg = getattr(provider, "provider_config", None)
+        cfg_dict = cfg if isinstance(cfg, dict) else {}
+
+        raw_provider_timeout = getattr(provider, "timeout", None)
+        if raw_provider_timeout is None:
+            raw_provider_timeout = cfg_dict.get("timeout")
+        _, provider_timeout = self._parse_optional_timeout(raw_provider_timeout)
+
+        has_first, first_timeout = self._parse_optional_timeout(
+            cfg_dict.get("stream_first_chunk_timeout")
+        )
+        if not has_first:
+            first_timeout = (
+                min(provider_timeout, self.DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_S)
+                if provider_timeout is not None
+                else self.DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_S
+            )
+
+        has_stall, stall_timeout = self._parse_optional_timeout(
+            cfg_dict.get("stream_stall_timeout")
+        )
+        if not has_stall:
+            stall_timeout = (
+                min(provider_timeout, self.DEFAULT_STREAM_STALL_TIMEOUT_S)
+                if provider_timeout is not None
+                else self.DEFAULT_STREAM_STALL_TIMEOUT_S
+            )
+
+        return first_timeout, stall_timeout
+
     async def _await_or_stop(
         self,
         awaitable: T.Awaitable[AwaitableResultT],
         *,
         interrupt_for_steering: bool = False,
+        timeout: float | None = None,
     ) -> AwaitableResultT | None:
-        """Await work until completion, stop, or an allowed steer.
+        """Await work until completion, stop, timeout, or an allowed steer.
 
         Args:
             awaitable: Operation to execute.
             interrupt_for_steering: Allow pending input to preempt model generation.
+            timeout: Optional positive wall-clock deadline in seconds.
 
         Returns:
             The operation result, or None when user cancellation wins the race.
 
         Raises:
             _ModelInterruptedBySteering: If steering preempts the operation.
+            _OperationTimeoutError: If ``timeout`` expires before completion.
             asyncio.CancelledError: If the outer Agent task is cancelled.
             Exception: Any exception raised by the awaited operation.
         """
@@ -726,10 +793,19 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         waiters = {abort_task}
         if steering_task is not None:
             waiters.add(steering_task)
+        deadline = (
+            time.monotonic() + timeout if timeout is not None and timeout > 0 else None
+        )
         try:
             while True:
-                await asyncio.wait(
+                remaining = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
+                )
+                done, _ = await asyncio.wait(
                     {operation_task, *waiters},
+                    timeout=remaining,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if self._is_stop_requested():
@@ -742,6 +818,12 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     raise _ModelInterruptedBySteering
                 if operation_task.done():
                     return operation_task.result()
+                if not done and deadline is not None:
+                    operation_task.cancel()
+                    await asyncio.gather(operation_task, return_exceptions=True)
+                    raise _OperationTimeoutError(
+                        f"Operation timed out after {timeout:g}s"
+                    )
                 # A pending steer woke steering_task but was discarded before preemption.
                 if steering_task is not None and steering_task.done():
                     waiters.discard(steering_task)
@@ -821,13 +903,19 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             budget=self._attempt_budget or RequestBudget(),
         )
 
-        async def receive(operation: Awaitable[LLMResponse]) -> LLMResponse | None:
+        async def receive(
+            operation: Awaitable[LLMResponse],
+            *,
+            timeout: float | None = None,
+        ) -> LLMResponse | None:
             # The provider task inherits this context, while consumers and hooks
             # run outside it and may issue independent calls of their own.
             token = current_request.set(attribution)
             try:
                 response = await self._await_or_stop(
-                    operation, interrupt_for_steering=True
+                    operation,
+                    interrupt_for_steering=True,
+                    timeout=timeout,
                 )
             finally:
                 current_request.reset(token)
@@ -980,16 +1068,40 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             if self._steering_signal.is_set():
                 raise _ModelInterruptedBySteering
             if effective_streaming:
+                first_chunk_timeout, stall_timeout = (
+                    self._resolve_stream_chunk_timeouts(active_provider)
+                )
+                received_chunk = False
                 stream = iterate_in_task(active_provider.text_chat_stream(**payload))
                 try:
                     while True:
+                        chunk_timeout = (
+                            stall_timeout if received_chunk else first_chunk_timeout
+                        )
                         try:
-                            response = await receive(anext(stream))
+                            response = await receive(
+                                anext(stream), timeout=chunk_timeout
+                            )
                         except StopAsyncIteration:
                             break
+                        except _OperationTimeoutError as exc:
+                            phase = "next chunk" if received_chunk else "first chunk"
+                            logger.warning(
+                                "Model stream timed out waiting for %s after %gs "
+                                "(provider=%s, model=%s)",
+                                phase,
+                                chunk_timeout,
+                                attribution.provider_id,
+                                attribution.model,
+                            )
+                            raise TimeoutError(
+                                f"Model stream timed out waiting for {phase} after "
+                                f"{chunk_timeout:g}s"
+                            ) from exc
                         if response is None:
                             status = TurnStatus.CANCELLED
                             break
+                        received_chunk = True
                         if response.usage is not None:
                             partial_usage = response.usage
                         if not response.is_chunk:

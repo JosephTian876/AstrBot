@@ -212,6 +212,21 @@ def _score_tool_match(
     return score
 
 
+def _is_always_load(tool: FunctionTool) -> bool:
+    """Return whether a tool or its underlying handler opted into always-load pinning."""
+    if getattr(tool, "always_load", False):
+        return True
+    handler = getattr(tool, "handler", None)
+    if handler is None:
+        return False
+    if getattr(handler, "always_load", False):
+        return True
+    wrapped_func = getattr(handler, "func", None)
+    return bool(
+        wrapped_func is not None and getattr(wrapped_func, "always_load", False)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredToolSession:
     """Immutable per-run deferred tool index with a static wire ``ToolSet``."""
@@ -253,7 +268,7 @@ class DeferredToolSession:
             if isinstance(name, str) and name.strip()
         }
         has_explicit_pin_policy = bool(explicit_pinned) or any(
-            getattr(tool, "always_load", False) for tool in active_tools
+            _is_always_load(tool) for tool in active_tools
         )
 
         # If every active tool already fits within the pinned budget and no
@@ -275,7 +290,7 @@ class DeferredToolSession:
 
         # 1. Explicitly pinned names and tools marked always_load.
         for tool in active_tools:
-            if tool.name in explicit_pinned or getattr(tool, "always_load", False):
+            if tool.name in explicit_pinned or _is_always_load(tool):
                 _pin(tool)
 
         # 2. Built-in AstrBot core tools up to safe_limit.

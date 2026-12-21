@@ -142,6 +142,8 @@ class FunctionTool(ToolSchema, Generic[TContext]):
     """
     execution_timeout: float | None = None
     """Optional per-call timeout in seconds, overriding the runner's default."""
+    always_load: bool = False
+    """Whether deferred tool discovery should keep this tool pinned directly on the wire."""
 
     def __repr__(self) -> str:
         return f"FuncTool(name={self.name}, parameters={self.parameters}, description={self.description})"
