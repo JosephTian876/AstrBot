@@ -41,6 +41,7 @@ from astrbot.core.star.star_manager import (
     PluginVersionUnsupportedError,
 )
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path, get_astrbot_temp_path
+from astrbot.core.utils.http_ssl import default_happy_eyeballs_delay
 
 PLUGIN_UPDATE_CONCURRENCY = 3
 PLUGIN_OPERATION_FAILED_MESSAGE = "插件操作失败，请查看服务端日志。"
@@ -1128,9 +1129,12 @@ class PluginService:
 
         remote_data = None
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-        connector = aiohttp.TCPConnector(ssl=ssl_context)
 
         for url in source.urls:
+            connector = aiohttp.TCPConnector(
+                ssl=ssl_context,
+                happy_eyeballs_delay=default_happy_eyeballs_delay(),
+            )
             try:
                 async with (
                     aiohttp.ClientSession(
@@ -1250,7 +1254,10 @@ class PluginService:
 
         try:
             ssl_context = ssl.create_default_context(cafile=certifi.where())
-            connector = aiohttp.TCPConnector(ssl=ssl_context)
+            connector = aiohttp.TCPConnector(
+                ssl=ssl_context,
+                happy_eyeballs_delay=default_happy_eyeballs_delay(),
+            )
 
             async with (
                 aiohttp.ClientSession(

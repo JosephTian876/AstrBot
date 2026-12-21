@@ -11,6 +11,7 @@ import aiohttp
 
 from astrbot.core import db_helper, logger
 from astrbot.core.config import VERSION
+from astrbot.core.utils.http_ssl import build_tls_connector
 
 
 class Metric:
@@ -208,7 +209,10 @@ class Metric:
         payload = {"metrics_data": payload_metrics}
 
         try:
-            async with aiohttp.ClientSession(trust_env=True) as session:
+            async with aiohttp.ClientSession(
+                trust_env=True,
+                connector=build_tls_connector(),
+            ) as session:
                 async with session.post(base_url, json=payload, timeout=3) as response:
                     if response.status != 200:
                         pass

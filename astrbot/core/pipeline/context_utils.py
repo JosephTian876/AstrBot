@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import traceback
 import typing as T
@@ -152,6 +153,27 @@ async def call_event_hook(
                 )
                 with plugin_scope(plugin_id):
                     await handler.handler(event, *args, **kwargs)
+            except asyncio.CancelledError:
+                logger.debug(
+                    "hook(%s) cancelled -> %s - %s",
+                    hook_type.name,
+                    plugin_name,
+                    handler.handler_name,
+                    extra={"plugin_name": plugin_name},
+                )
+                event.trace.record(
+                    "handler_end",
+                    kind="plugin_handler",
+                    status="cancelled",
+                    plugin=plugin_name,
+                    plugin_display_name=plugin_display_name or plugin_name,
+                    handler=handler.handler_name,
+                    handler_full_name=handler.handler_full_name,
+                    handler_type=handler.event_type.name,
+                    handler_category=handler_category,
+                    hook=hook_type.name,
+                )
+                raise
             except BaseException as exc:
                 logger.error(traceback.format_exc(), extra={"plugin_name": plugin_name})
                 event.trace.record(

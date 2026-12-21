@@ -400,6 +400,11 @@ class LogManager:
         "apscheduler": logging.WARNING,
         "httpx": logging.WARNING,
         "httpcore": logging.WARNING,
+        "httpcore2": logging.WARNING,
+        "hpack": logging.WARNING,
+        "urllib3": logging.WARNING,
+        "PIL": logging.WARNING,
+        "markdown_it": logging.WARNING,
     }
 
     @classmethod

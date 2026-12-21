@@ -100,8 +100,9 @@ class BackupService:
     @property
     def backup_dir(self) -> str:
         """Return the effective backup directory (dynamic unless overridden)."""
-        if self._backup_dir_override is not None:
-            return self._backup_dir_override
+        override = getattr(self, "_backup_dir_override", None)
+        if override is not None:
+            return override
         return self._resolve_backup_dir_state(check_writable=False)[
             "effective_backup_dir"
         ]
@@ -109,14 +110,17 @@ class BackupService:
     @backup_dir.setter
     def backup_dir(self, value: str) -> None:
         self._backup_dir_override = value
-        if self._chunks_dir_override is None and hasattr(self, "chunked_uploads"):
+        if getattr(self, "_chunks_dir_override", None) is None and hasattr(
+            self, "chunked_uploads"
+        ):
             self.chunked_uploads.chunks_root = Path(value) / ".chunks"
 
     @property
     def chunks_dir(self) -> str:
         """Return the effective temporary chunks directory."""
-        if self._chunks_dir_override is not None:
-            return self._chunks_dir_override
+        override = getattr(self, "_chunks_dir_override", None)
+        if override is not None:
+            return override
         return os.path.join(self.backup_dir, ".chunks")
 
     @chunks_dir.setter
@@ -126,7 +130,9 @@ class BackupService:
             self.chunked_uploads.chunks_root = Path(value)
 
     def _sync_chunks_root(self, backup_dir: str) -> None:
-        if self._chunks_dir_override is None:
+        if getattr(self, "_chunks_dir_override", None) is None and hasattr(
+            self, "chunked_uploads"
+        ):
             self.chunked_uploads.chunks_root = Path(backup_dir) / ".chunks"
 
     def _get_configured_backup_dir(self) -> str:
@@ -154,8 +160,8 @@ class BackupService:
         self, *, check_writable: bool = False
     ) -> dict[str, Any]:
         default_dir = get_default_astrbot_backups_path()
-        if self._backup_dir_override is not None:
-            override_path = self._backup_dir_override
+        override_path = getattr(self, "_backup_dir_override", None)
+        if override_path is not None:
             if check_writable:
                 try:
                     Path(override_path).mkdir(parents=True, exist_ok=True)
@@ -224,7 +230,7 @@ class BackupService:
             }
 
     def _require_valid_backup_dir(self, *, check_writable: bool = False) -> str:
-        if self._closing:
+        if getattr(self, "_closing", False):
             raise BackupServiceError("Shutdown in progress.")
         state = self._resolve_backup_dir_state(check_writable=check_writable)
         if not state["is_valid"]:
@@ -573,7 +579,8 @@ class BackupService:
         return _callback
 
     def ensure_cleanup_task_started(self) -> None:
-        self.chunked_uploads.ensure_cleanup_task_started()
+        if hasattr(self, "chunked_uploads"):
+            self.chunked_uploads.ensure_cleanup_task_started()
 
     async def cleanup_upload_session(self, upload_id: str) -> None:
         await self.chunked_uploads.cleanup_session(upload_id)

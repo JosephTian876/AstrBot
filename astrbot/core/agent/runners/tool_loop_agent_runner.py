@@ -1683,15 +1683,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         log_context_sanitize_stats(stats)
         return sanitized_contexts
 
-    def _exclude_tripped_tools(self, tool_set: ToolSet | None) -> ToolSet | None:
-        """Exclude disabled or tripped tools without mutating the candidate set."""
+    def _exclude_inactive_tools(self, tool_set: ToolSet | None) -> ToolSet | None:
+        """Exclude disabled tools without mutating the candidate set or wire schema for tripped tools."""
         if not tool_set or not isinstance(tool_set, ToolSet):
             return tool_set
-        remaining = [
-            tool
-            for tool in tool_set.tools
-            if getattr(tool, "active", True) and tool.name not in self._tripped_tools
-        ]
+        remaining = [tool for tool in tool_set.tools if getattr(tool, "active", True)]
         if len(remaining) == len(tool_set.tools):
             return tool_set
         if not remaining:
@@ -1737,7 +1733,10 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             effective_tool_set = self._deferred_tool_session.wire_tool_set or None
         else:
             effective_tool_set = tool_set
-        return self._exclude_tripped_tools(effective_tool_set)
+        # Keep tripped tools in the wire tool schema so the KV prompt cache
+        # prefix stays byte-identical across the turn; circuit-breaker refusals
+        # are enforced at tool dispatch time instead.
+        return self._exclude_inactive_tools(effective_tool_set)
 
     def _simple_print_message_role(self, tag: str, messages: list):
         roles = [m.role for m in messages]
@@ -2005,7 +2004,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             logger.warning(
                 "Tool circuit breaker tripped for '%s' "
                 "(consecutive_failures=%d, immediate=%s); "
-                "masking tool for the remainder of this turn.",
+                "blocking execution for the remainder of this turn (wire schema preserved for KV cache).",
                 tool_name,
                 failures,
                 immediate_trip,
@@ -3130,6 +3129,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                         func_tool_args = target_args or {}
 
                 if func_tool_name in self._tripped_tools:
+                    name = func_tool_name
                     status = "circuit_open"
                     notice = self.TOOL_CIRCUIT_BREAKER_NOTICE_TEMPLATE.format(
                         tool_name=func_tool_name

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import inspect
 import logging
@@ -17,6 +18,7 @@ import psutil
 from PIL import Image
 
 from .astrbot_path import get_astrbot_temp_path
+from .http_ssl import default_happy_eyeballs_delay
 
 logger = logging.getLogger("astrbot")
 
@@ -110,6 +112,13 @@ def save_temp_img(img: Image.Image | bytes) -> str:
     return p
 
 
+def _write_bytes_sync(path: str, payload: bytes) -> str:
+    """Write raw bytes to ``path`` synchronously (intended for worker threads)."""
+    with open(path, "wb") as f:
+        f.write(payload)
+    return path
+
+
 async def download_image_by_url(
     url: str,
     post: bool = False,
@@ -121,25 +130,26 @@ async def download_image_by_url(
         ssl_context = ssl.create_default_context(
             cafile=certifi.where(),
         )  # 使用 certifi 提供的 CA 证书
-        connector = aiohttp.TCPConnector(ssl=ssl_context)  # 使用 certifi 的根证书
+        connector = aiohttp.TCPConnector(
+            ssl=ssl_context,
+            happy_eyeballs_delay=default_happy_eyeballs_delay(),
+        )  # 使用 certifi 的根证书
         async with aiohttp.ClientSession(
             trust_env=True,
             connector=connector,
         ) as session:
             if post:
                 async with session.post(url, json=post_data) as resp:
+                    payload = await resp.read()
                     if not path:
-                        return save_temp_img(await resp.read())
-                    with open(path, "wb") as f:
-                        f.write(await resp.read())
-                    return path
+                        return await asyncio.to_thread(save_temp_img, payload)
+                    return await asyncio.to_thread(_write_bytes_sync, path, payload)
             else:
                 async with session.get(url) as resp:
+                    payload = await resp.read()
                     if not path:
-                        return save_temp_img(await resp.read())
-                    with open(path, "wb") as f:
-                        f.write(await resp.read())
-                    return path
+                        return await asyncio.to_thread(save_temp_img, payload)
+                    return await asyncio.to_thread(_write_bytes_sync, path, payload)
     except (aiohttp.ClientConnectorSSLError, aiohttp.ClientConnectorCertificateError):
         # 关闭SSL验证（仅在证书验证失败时作为fallback）
         logger.warning(
@@ -151,21 +161,23 @@ async def download_image_by_url(
         ssl_context = ssl.create_default_context()
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession() as session:
+        fallback_connector = aiohttp.TCPConnector(
+            ssl=ssl_context,
+            happy_eyeballs_delay=default_happy_eyeballs_delay(),
+        )
+        async with aiohttp.ClientSession(connector=fallback_connector) as session:
             if post:
                 async with session.post(url, json=post_data, ssl=ssl_context) as resp:
+                    payload = await resp.read()
                     if not path:
-                        return save_temp_img(await resp.read())
-                    with open(path, "wb") as f:
-                        f.write(await resp.read())
-                    return path
+                        return await asyncio.to_thread(save_temp_img, payload)
+                    return await asyncio.to_thread(_write_bytes_sync, path, payload)
             else:
                 async with session.get(url, ssl=ssl_context) as resp:
+                    payload = await resp.read()
                     if not path:
-                        return save_temp_img(await resp.read())
-                    with open(path, "wb") as f:
-                        f.write(await resp.read())
-                    return path
+                        return await asyncio.to_thread(save_temp_img, payload)
+                    return await asyncio.to_thread(_write_bytes_sync, path, payload)
     except Exception as e:
         raise e
 
@@ -298,7 +310,10 @@ async def download_file(
         ssl_context = ssl.create_default_context(
             cafile=certifi.where(),
         )  # 使用 certifi 提供的 CA 证书
-        connector = aiohttp.TCPConnector(ssl=ssl_context)
+        connector = aiohttp.TCPConnector(
+            ssl=ssl_context,
+            happy_eyeballs_delay=default_happy_eyeballs_delay(),
+        )
         async with aiohttp.ClientSession(
             trust_env=True,
             connector=connector,
@@ -330,7 +345,11 @@ async def download_file(
         ssl_context = ssl.create_default_context()
         ssl_context.check_hostname = False
         ssl_context.verify_mode = ssl.CERT_NONE
-        async with aiohttp.ClientSession() as session:
+        fallback_connector = aiohttp.TCPConnector(
+            ssl=ssl_context,
+            happy_eyeballs_delay=default_happy_eyeballs_delay(),
+        )
+        async with aiohttp.ClientSession(connector=fallback_connector) as session:
             async with session.get(url, ssl=ssl_context, timeout=120) as resp:
                 _raise_for_download_status(resp, url)
                 with open(path, "wb") as f:
