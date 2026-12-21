@@ -7,6 +7,7 @@ import logging
 import sys
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from astrbot.core.agent.hooks import BaseAgentRunHooks
@@ -17,7 +18,16 @@ from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.agent.tool_executor import BaseFunctionToolExecutor
 from astrbot.core.log import LogManager
 from astrbot.core.pipeline import context_utils
-from astrbot.core.provider.entities import LLMResponse, ProviderRequest
+from astrbot.core.provider.entities import (
+    DecisionBooleanQuestion,
+    DecisionError,
+    LLMResponse,
+    ProviderRequest,
+)
+from astrbot.core.provider.sources.system_one_decision_source import (
+    _RESPONSE_SUMMARY_CHARS,
+    SystemOneDecisionProvider,
+)
 from astrbot.core.star.star_handler import EventType
 from astrbot.core.utils import http_ssl
 
@@ -122,9 +132,7 @@ async def test_circuit_breaker_preserves_wire_tool_schema_and_rejects_at_dispatc
     text = (
         content
         if isinstance(content, str)
-        else " ".join(
-            p.text for p in content if isinstance(p, TextPart)
-        )
+        else " ".join(p.text for p in content if isinstance(p, TextPart))
     )
     assert "Tool circuit breaker" in text
     assert "send_message_to_user" in text
@@ -279,10 +287,142 @@ async def test_download_image_by_url_offloads_file_write_and_uses_safe_connector
     monkeypatch.setattr(io_mod.asyncio, "to_thread", spy_to_thread)
 
     dest = tmp_path / "img.png"
-    out = await io_mod.download_image_by_url("https://example.test/a.png", path=str(dest))
+    out = await io_mod.download_image_by_url(
+        "https://example.test/a.png", path=str(dest)
+    )
     assert out == str(dest)
     assert dest.read_bytes() == b"png-bytes"
     assert len(to_thread_calls) == 1
     assert connector_kwargs[0]["happy_eyeballs_delay"] == (
         None if sys.platform == "win32" else 0.25
     )
+
+
+def _make_system_one_provider(
+    handler,
+    *,
+    api_key: str = "custom-secret-token-xyz",
+) -> SystemOneDecisionProvider:
+    return SystemOneDecisionProvider(
+        {
+            "id": "system-one-test",
+            "api_base": "https://decision.example.test",
+            "key": api_key,
+            "model": "jev-latest",
+            "timeout": 2,
+            "total_timeout": 5,
+        },
+        {},
+        transport=httpx.MockTransport(handler),
+    )
+
+
+@pytest.mark.asyncio
+async def test_system_one_http_error_logs_and_raises_sanitized_json_detail(caplog):
+    """Structured JSON error details (code/message/traceId) are logged and raised while redacting secrets."""
+    caplog.set_level(logging.ERROR, logger="astrbot")
+    provider = _make_system_one_provider(
+        lambda request: httpx.Response(
+            422,
+            json={
+                "code": "JEV_UPSTREAM_REJECTED",
+                "message": "JEV 上游拒绝请求内容或输入长度 (Bearer sk-secret1234567890abcd / custom-secret-token-xyz)",
+                "traceId": "trace-422-abc",
+                "state": "private-conversation-must-not-leak",
+            },
+        )
+    )
+    try:
+        with pytest.raises(DecisionError) as exc_info:
+            await provider.ask({"need_reply": DecisionBooleanQuestion("Should reply?")})
+    finally:
+        await provider.terminate()
+
+    err_msg = str(exc_info.value)
+    assert "HTTP 422" in err_msg
+    assert "JEV_UPSTREAM_REJECTED" in err_msg
+    assert "trace-422-abc" in err_msg
+    assert "private-conversation-must-not-leak" not in err_msg
+    assert "sk-secret1234567890abcd" not in err_msg
+    assert "custom-secret-token-xyz" not in err_msg
+
+    assert "HTTP 422" in caplog.text
+    assert "JEV_UPSTREAM_REJECTED" in caplog.text
+    assert "trace-422-abc" in caplog.text
+    assert "private-conversation-must-not-leak" not in caplog.text
+    assert "sk-secret1234567890abcd" not in caplog.text
+    assert "custom-secret-token-xyz" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_system_one_http_error_nested_error_and_plain_text_truncation(caplog):
+    """Nested OpenAI-style error payloads and long plain-text error bodies are sanitized and bounded."""
+    caplog.set_level(logging.ERROR, logger="astrbot")
+
+    nested_provider = _make_system_one_provider(
+        lambda request: httpx.Response(
+            401,
+            json={
+                "error": {
+                    "code": "invalid_api_key",
+                    "type": "authentication_error",
+                    "message": "Incorrect key custom-secret-token-xyz provided",
+                },
+                "state": "secret-state-echo",
+            },
+        )
+    )
+    try:
+        with pytest.raises(DecisionError) as exc_info:
+            await nested_provider.ask({"q": DecisionBooleanQuestion("Q?")})
+    finally:
+        await nested_provider.terminate()
+
+    nested_msg = str(exc_info.value)
+    assert "HTTP 401" in nested_msg
+    assert "invalid_api_key" in nested_msg
+    assert "authentication_error" in nested_msg
+    assert "custom-secret-token-xyz" not in nested_msg
+    assert "secret-state-echo" not in nested_msg
+
+    long_body = ("upstream gateway error " * 60) + "Bearer sk-leak9876543210abcdef"
+    plain_provider = _make_system_one_provider(
+        lambda request: httpx.Response(
+            502,
+            text=long_body,
+            headers={"Content-Type": "text/plain"},
+        )
+    )
+    try:
+        with pytest.raises(DecisionError) as exc_info:
+            await plain_provider.ask({"q": DecisionBooleanQuestion("Q?")})
+    finally:
+        await plain_provider.terminate()
+
+    plain_msg = str(exc_info.value)
+    assert "HTTP 502" in plain_msg
+    assert "upstream gateway error" in plain_msg
+    assert plain_msg.endswith("...")
+    detail_part = plain_msg.split(": ", 1)[1]
+    assert len(detail_part) <= _RESPONSE_SUMMARY_CHARS
+    assert "sk-leak9876543210abcdef" not in plain_msg
+
+    short_secret_provider = _make_system_one_provider(
+        lambda request: httpx.Response(
+            403,
+            text="Access denied for Bearer sk-leak9876543210abcdef and custom-secret-token-xyz",
+            headers={"Content-Type": "text/plain"},
+        )
+    )
+    try:
+        with pytest.raises(DecisionError) as exc_info:
+            await short_secret_provider.ask({"q": DecisionBooleanQuestion("Q?")})
+    finally:
+        await short_secret_provider.terminate()
+
+    short_msg = str(exc_info.value)
+    assert "HTTP 403" in short_msg
+    assert "Access denied" in short_msg
+    assert "[REDACTED]" in short_msg
+    assert "sk-leak9876543210abcdef" not in short_msg
+    assert "custom-secret-token-xyz" not in short_msg

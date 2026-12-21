@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from astrbot import logger
+from astrbot.core.utils.error_redaction import redact_sensitive_text
 from astrbot.core.utils.network_utils import log_connection_failure
 
 from ..entities import (
@@ -30,6 +31,19 @@ from .request_retry import retry_provider_request
 _DEFAULT_TOTAL_TIMEOUT = 5.0
 _DEFAULT_MAX_CONCURRENCY = 4
 _RESPONSE_SUMMARY_CHARS = 500
+_ERROR_DETAIL_KEYS = (
+    "code",
+    "error_code",
+    "type",
+    "message",
+    "msg",
+    "detail",
+    "error_description",
+    "traceId",
+    "trace_id",
+    "request_id",
+    "requestId",
+)
 # Allow half a six-decimal unit per probability and one ULP for the floating-point sum.
 _PROBABILITY_ROUNDING_ERROR = 0.5e-6
 
@@ -39,6 +53,74 @@ def _summarize_response(value: Any) -> str:
     if len(summary) <= _RESPONSE_SUMMARY_CHARS:
         return summary
     return f"{summary[: _RESPONSE_SUMMARY_CHARS - 3]}..."
+
+
+def _sanitize_error_text(text: str, *, api_key: str = "") -> str:
+    cleaned = redact_sensitive_text(text)
+    if api_key:
+        cleaned = cleaned.replace(api_key, "[REDACTED]")
+    return cleaned
+
+
+def _summarize_http_error_response(
+    response: httpx.Response,
+    *,
+    api_key: str = "",
+) -> str:
+    """Extract a compact, secret-redacted diagnostic summary from an error response.
+
+    For JSON error payloads, only standard diagnostic fields (code/message/traceId,
+    etc.) are retained so echoed request state is never leaked into logs.
+    """
+    try:
+        payload = response.json()
+    except httpx.StreamError:
+        return ""
+    except (ValueError, UnicodeDecodeError):
+        try:
+            raw_text = response.text
+        except Exception:
+            return ""
+        compact = " ".join(raw_text.strip()[: _RESPONSE_SUMMARY_CHARS * 4].split())
+        if not compact:
+            return ""
+        sanitized = _sanitize_error_text(compact, api_key=api_key)
+        if len(sanitized) <= _RESPONSE_SUMMARY_CHARS:
+            return sanitized
+        return f"{sanitized[: _RESPONSE_SUMMARY_CHARS - 3]}..."
+
+    if not isinstance(payload, Mapping):
+        return ""
+
+    extracted: dict[str, Any] = {}
+    nested_error = payload.get("error")
+    sources: list[Mapping[str, Any]] = [payload]
+    if isinstance(nested_error, Mapping):
+        sources.append(nested_error)
+    elif isinstance(nested_error, str) and nested_error.strip():
+        extracted["error"] = _sanitize_error_text(
+            " ".join(nested_error.split()),
+            api_key=api_key,
+        )
+
+    for source in sources:
+        for key in _ERROR_DETAIL_KEYS:
+            if key in extracted:
+                continue
+            value = source.get(key)
+            if isinstance(value, str):
+                compact_val = " ".join(value.split())
+                if compact_val:
+                    extracted[key] = _sanitize_error_text(
+                        compact_val,
+                        api_key=api_key,
+                    )
+            elif isinstance(value, (int, float, bool)):
+                extracted[key] = value
+
+    if not extracted:
+        return ""
+    return _summarize_response(extracted)
 
 
 @register_provider_adapter(
@@ -202,12 +284,14 @@ class SystemOneDecisionProvider(DecisionProvider):
                 f"System One attempt timed out after {self.timeout:g}s"
             ) from exc
         except httpx.HTTPStatusError as exc:
+            detail = _summarize_http_error_response(exc.response, api_key=self.api_key)
+            suffix = f": {detail}" if detail else ""
             logger.error(
                 f"[System One Decision] HTTP {exc.response.status_code} from "
-                f"{self.base_url}"
+                f"{self.base_url}{suffix}"
             )
             raise DecisionError(
-                f"System One endpoint returned HTTP {exc.response.status_code}"
+                f"System One endpoint returned HTTP {exc.response.status_code}{suffix}"
             ) from exc
         except httpx.RequestError as exc:
             log_connection_failure("System One Decision", exc, self.proxy)
