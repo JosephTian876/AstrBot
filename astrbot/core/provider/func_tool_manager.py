@@ -244,6 +244,7 @@ class _PermissionGuardedTool(FunctionTool):
             self.active = getattr(tool, "active", True)
             self.is_background_task = getattr(tool, "is_background_task", False)
             self.execution_timeout = getattr(tool, "execution_timeout", None)
+            self.always_load = bool(getattr(tool, "always_load", False))
         else:
             super().__init__(
                 name=tool.name,
@@ -251,6 +252,7 @@ class _PermissionGuardedTool(FunctionTool):
                 parameters=getattr(tool, "parameters", {}),
                 is_background_task=getattr(tool, "is_background_task", False),
                 execution_timeout=getattr(tool, "execution_timeout", None),
+                always_load=bool(getattr(tool, "always_load", False)),
             )
             # Mirror mutable state from the underlying tool
             self.active = getattr(tool, "active", True)

@@ -472,6 +472,42 @@ def test_deferred_tools_honors_always_load_field_and_partial_handler():
     assert "memory_companion_recall" not in session.deferred_by_name
 
 
+def test_func_tool_manager_permission_guard_preserves_always_load_on_wire():
+    """FunctionToolManager.get_full_tool_set() preserves always_load through _PermissionGuardedTool."""
+    from functools import partial
+
+    from astrbot.core.agent.deferred_tools import DeferredToolSession
+    from astrbot.core.provider.func_tool_manager import FunctionToolManager
+
+    async def _recall_fn(*_a, **_kw):
+        return "ok"
+
+    _recall_fn.always_load = True  # type: ignore[attr-defined]
+
+    async def _other_fn(*_a, **_kw):
+        return "ok"
+
+    mgr = FunctionToolManager()
+    mgr.add_func(
+        "memory_companion_recall", [], "Recall memories", partial(_recall_fn, object())
+    )
+    mgr.add_func("pinned_by_attr", [], "Pinned directly on FuncTool", _other_fn)
+    pinned_tool = mgr.get_func("pinned_by_attr")
+    assert pinned_tool is not None
+    pinned_tool.always_load = True
+    for i in range(20):
+        mgr.add_func(f"plugin_tool_{i:02d}", [], "Deferred tool", _other_fn)
+
+    guarded_set = mgr.get_full_tool_set()
+    session = DeferredToolSession.from_tool_set(guarded_set)
+    wire_names = {t.name for t in session.wire_tool_set.tools}
+    assert "memory_companion_recall" in wire_names
+    assert "pinned_by_attr" in wire_names
+    assert "memory_companion_recall" not in session.deferred_by_name
+    assert "pinned_by_attr" not in session.deferred_by_name
+    assert "plugin_tool_00" in session.deferred_by_name
+
+
 def test_stream_chunk_timeout_resolution_clamps_long_timeout_and_honors_overrides():
     """Streaming timeout guard caps 600s timeouts to 90s/60s, respects shorter ones, and supports 0=off."""
     runner = ToolLoopAgentRunner()

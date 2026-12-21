@@ -213,18 +213,22 @@ def _score_tool_match(
 
 
 def _is_always_load(tool: FunctionTool) -> bool:
-    """Return whether a tool or its underlying handler opted into always-load pinning."""
-    if getattr(tool, "always_load", False):
-        return True
-    handler = getattr(tool, "handler", None)
-    if handler is None:
-        return False
-    if getattr(handler, "always_load", False):
-        return True
-    wrapped_func = getattr(handler, "func", None)
-    return bool(
-        wrapped_func is not None and getattr(wrapped_func, "always_load", False)
-    )
+    """Return whether a tool, its wrapped proxy target, or handler opted into always-load."""
+    seen: set[int] = set()
+    cur: Any = tool
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "always_load", False):
+            return True
+        handler = getattr(cur, "handler", None)
+        if handler is not None:
+            if getattr(handler, "always_load", False):
+                return True
+            wrapped_func = getattr(handler, "func", None)
+            if wrapped_func is not None and getattr(wrapped_func, "always_load", False):
+                return True
+        cur = getattr(cur, "_wrapped", None)
+    return False
 
 
 @dataclass(frozen=True, slots=True)
