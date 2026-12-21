@@ -1,7 +1,8 @@
 import json
 import re
 import time
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ..message import AudioURLPart, ImageURLPart, Message, TextPart, ThinkPart
 
@@ -72,9 +73,11 @@ class EstimateTokenCounter:
 
     def count_tokens(
         self,
-        messages: list[Message],
+        messages: Sequence[Message | Mapping[str, Any]],
         trusted_token_usage: int = 0,
         extra_overhead_tokens: int = 0,
+        *,
+        allow_underreport_guard: bool = True,
     ) -> int:
         """Count tokens in ``messages`` with a guarded floor against under-reporting.
 
@@ -85,20 +88,31 @@ class EstimateTokenCounter:
         context compaction still triggers before hitting API context limits.
 
         Args:
-            messages: Conversation messages to measure.
+            messages: Conversation messages (``Message`` instances or wire dicts)
+                to measure.
             trusted_token_usage: Provider-reported prompt/context token count,
                 or 0 when unavailable.
             extra_overhead_tokens: Additional estimated prompt overhead not
                 represented in ``messages`` (such as active tool schemas or a
                 separately supplied system prompt).
+            allow_underreport_guard: When ``False``, trust ``trusted_token_usage``
+                directly without comparing against ``messages`` (used when
+                ``messages`` is unprojected history and ``trusted_token_usage``
+                was already validated against the projected wire payload).
 
         Returns:
             Guarded total token count estimate.
         """
+        if trusted_token_usage > 0 and not allow_underreport_guard:
+            return trusted_token_usage
+
         text_and_tool_total = max(0, int(extra_overhead_tokens))
         media_total = 0
         for msg in messages:
-            content = msg.content
+            is_mapping = isinstance(msg, Mapping)
+            content = (
+                msg.get("content") if is_mapping else getattr(msg, "content", None)
+            )
             if isinstance(content, str):
                 text_and_tool_total += self._estimate_tokens(content)
             elif isinstance(content, list):
@@ -111,9 +125,32 @@ class EstimateTokenCounter:
                         media_total += IMAGE_TOKEN_ESTIMATE
                     elif isinstance(part, AudioURLPart):
                         media_total += AUDIO_TOKEN_ESTIMATE
+                    elif isinstance(part, Mapping):
+                        part_type = part.get("type")
+                        if part_type == "text":
+                            text = part.get("text")
+                            if isinstance(text, str):
+                                text_and_tool_total += self._estimate_tokens(text)
+                        elif part_type in {"thinking", "think", "reasoning"}:
+                            think = (
+                                part.get("thinking")
+                                or part.get("think")
+                                or part.get("text")
+                            )
+                            if isinstance(think, str):
+                                text_and_tool_total += self._estimate_tokens(think)
+                        elif part_type in {"image_url", "image"}:
+                            media_total += IMAGE_TOKEN_ESTIMATE
+                        elif part_type in {"audio_url", "input_audio", "audio"}:
+                            media_total += AUDIO_TOKEN_ESTIMATE
 
-            if msg.tool_calls:
-                for tc in msg.tool_calls:
+            tool_calls = (
+                msg.get("tool_calls")
+                if is_mapping
+                else getattr(msg, "tool_calls", None)
+            )
+            if tool_calls:
+                for tc in tool_calls:
                     tc_str = json.dumps(
                         tc if isinstance(tc, dict) else tc.model_dump(),
                         ensure_ascii=False,

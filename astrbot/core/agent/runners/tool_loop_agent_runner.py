@@ -297,8 +297,13 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         "in this message. Address the steering follow-up while retaining that turn-opening context.]\n"
     )
     _FLOATED_TEMP_CONTEXT_CLOSE = "\n</active_turn_context_carryover>"
+    _UNSET_OUTBOUND_TOOL: T.Final[object] = object()
     _attempt_provider: Provider | None = None
     _provider_health_tracker: ProviderHealthTracker = default_provider_health_tracker
+    _last_outbound_contexts: list[Message] | list[dict[str, T.Any]] | None = None
+    _last_outbound_func_tool: T.Any = _UNSET_OUTBOUND_TOOL
+    _last_outbound_system_prompt: str | None = None
+    _last_outbound_local_est: int | None = None
 
     async def _complete_with_assistant_response(self, llm_resp: LLMResponse) -> None:
         """Record a plain reply and continue if accepted steering is still pending.
@@ -463,6 +468,12 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self._tripped_tools: set[str] = set()
         self._last_reported_input_tokens: int | None = None
         self._last_effective_input_tokens: int | None = None
+        self._last_outbound_local_est: int | None = None
+        self._last_outbound_contexts: list[Message] | list[dict[str, T.Any]] | None = (
+            None
+        )
+        self._last_outbound_func_tool: T.Any = self._UNSET_OUTBOUND_TOOL
+        self._last_outbound_system_prompt: str | None = None
         self._pending_appended_tokens: int = 0
         self._cached_tool_overhead_key: str | None = None
         self._cached_tool_overhead_tokens: int = 0
@@ -952,6 +963,12 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             )
         finally:
             self._attempt_provider = prev_attempt_provider
+        self._last_outbound_contexts = payload["contexts"]
+        self._last_outbound_func_tool = payload.get("func_tool")
+        raw_sys = payload.get("system_prompt")
+        self._last_outbound_system_prompt = (
+            raw_sys if isinstance(raw_sys, str) and raw_sys else None
+        )
         if self._events.active:
             if completed := self._finish_message():
                 await self._events.emit(completed)
@@ -2331,6 +2348,44 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             if not completed or self.done():
                 await self._finish_run()
 
+    def _has_outbound_context_projection(self) -> bool:
+        """Return True when an outbound hook transforms contexts at the wire boundary."""
+        if self._project_context is not None:
+            return True
+        inst_dict = self.__dict__
+        return (
+            "_recorded_responses" in inst_dict
+            or "_sanitize_contexts_for_provider" in inst_dict
+        )
+
+    def _estimate_tool_schema_tokens(self, func_tool: ToolSet | None) -> int:
+        """Estimate token overhead for a tool schema set using a single-entry cache."""
+        if func_tool is None or func_tool.empty():
+            return 0
+        try:
+            schema_json = json.dumps(func_tool.openai_schema(), ensure_ascii=False)
+            if self._cached_tool_overhead_key != schema_json:
+                self._cached_tool_overhead_tokens = (
+                    self._tool_result_token_counter._estimate_tokens(schema_json)
+                )
+                self._cached_tool_overhead_key = schema_json
+            return self._cached_tool_overhead_tokens
+        except (TypeError, ValueError, OverflowError):
+            logger.debug("Unable to estimate the current tool schema size.")
+            return 0
+
+    @staticmethod
+    def _contexts_include_system_message(
+        contexts: list[Message] | list[dict[str, T.Any]],
+    ) -> bool:
+        for msg in contexts:
+            role = (
+                msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
+            )
+            if role == "system":
+                return True
+        return False
+
     def _should_warn_suspect_usage(self) -> bool:
         """Rate-limit suspect token-usage warnings per provider and session."""
         provider_cfg = getattr(self.provider, "provider_config", None)
@@ -2388,19 +2443,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             or self.llm_compress_provider is self.provider
         ):
             self.request_context_manager.compressor.func_tool = wire_tools
-        tool_overhead = 0
-        if wire_tools is not None and not wire_tools.empty():
-            try:
-                schema_json = json.dumps(wire_tools.openai_schema(), ensure_ascii=False)
-                if self._cached_tool_overhead_key != schema_json:
-                    self._cached_tool_overhead_tokens = (
-                        self._tool_result_token_counter._estimate_tokens(schema_json)
-                    )
-                    self._cached_tool_overhead_key = schema_json
-                tool_overhead = self._cached_tool_overhead_tokens
-            except (TypeError, ValueError, OverflowError):
-                logger.debug("Unable to estimate the current tool schema size.")
+        tool_overhead = self._estimate_tool_schema_tokens(wire_tools)
         self.request_context_manager.extra_overhead_tokens = tool_overhead
+        self.request_context_manager.allow_underreport_guard = (
+            not self._has_outbound_context_projection()
+        )
 
         # Process request-time context before sending it to the provider.
         token_usage = self.req.conversation.token_usage if self.req.conversation else 0
@@ -2424,6 +2471,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         if compacted_before_call:
             self._last_reported_input_tokens = None
             self._last_effective_input_tokens = None
+            self._last_outbound_local_est = None
             self._pending_appended_tokens = 0
             if self._conversation_event_sink is not None:
                 yield self._context_response(reason="compaction", origin="system")
@@ -2431,6 +2479,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
 
         primary_provider = self.provider
         for overflow_attempt in range(2):
+            self._last_outbound_contexts = None
+            self._last_outbound_func_tool = self._UNSET_OUTBOUND_TOOL
+            self._last_outbound_system_prompt = None
             try:
                 async with aclosing(
                     self._iter_llm_responses_with_fallback(
@@ -2511,10 +2562,41 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 if llm_response.context_token_usage is not None
                                 else llm_response.usage.total
                             )
-                            local_est = self._tool_result_token_counter.count_tokens(
-                                self.run_context.messages,
-                                extra_overhead_tokens=tool_overhead,
+                            outbound_contexts = self._last_outbound_contexts
+                            effective_contexts = (
+                                outbound_contexts
+                                if outbound_contexts is not None
+                                else self.run_context.messages
                             )
+                            if (
+                                self._last_outbound_func_tool
+                                is self._UNSET_OUTBOUND_TOOL
+                            ):
+                                effective_tool_overhead = tool_overhead
+                            else:
+                                effective_tool_overhead = (
+                                    self._estimate_tool_schema_tokens(
+                                        self._last_outbound_func_tool
+                                    )
+                                )
+                            if (
+                                self._last_outbound_system_prompt
+                                and not self._contexts_include_system_message(
+                                    effective_contexts
+                                )
+                            ):
+                                effective_tool_overhead += (
+                                    self._tool_result_token_counter._estimate_tokens(
+                                        self._last_outbound_system_prompt
+                                    )
+                                )
+                            local_est = self._tool_result_token_counter.count_tokens(
+                                effective_contexts,
+                                extra_overhead_tokens=effective_tool_overhead,
+                            )
+                            self._last_outbound_contexts = None
+                            self._last_outbound_func_tool = self._UNSET_OUTBOUND_TOOL
+                            self._last_outbound_system_prompt = None
                             has_generated_output = bool(
                                 (llm_response.completion_text or "").strip()
                                 or (llm_response.reasoning_content or "").strip()
@@ -2523,8 +2605,13 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                             zero_output_suspect = (
                                 has_generated_output and llm_response.usage.output == 0
                             )
+                            outbound_shrank = (
+                                self._last_outbound_local_est is not None
+                                and local_est < self._last_outbound_local_est
+                            )
                             non_monotonic_suspect = (
-                                self._last_reported_input_tokens is not None
+                                not outbound_shrank
+                                and self._last_reported_input_tokens is not None
                                 and self._pending_appended_tokens >= 256
                                 and reported_input <= self._last_reported_input_tokens
                             )
@@ -2585,6 +2672,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 if self.req.conversation:
                                     self.req.conversation.token_usage = reported_context
                             self._last_reported_input_tokens = reported_input
+                            self._last_outbound_local_est = local_est
                             self._pending_appended_tokens = 0
                         # Preserve legacy statistics for history and plugin readers.
                         self.stats.end_time = time.time()
@@ -2616,6 +2704,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     self.run_context.messages = compacted_messages
                     self._last_reported_input_tokens = None
                     self._last_effective_input_tokens = None
+                    self._last_outbound_local_est = None
                     self._pending_appended_tokens = 0
                     if self.req.conversation:
                         self.req.conversation.token_usage = 0

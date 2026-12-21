@@ -1051,3 +1051,183 @@ async def test_gif_caption_and_gemini_normalize_transcode_animated_gif(tmp_path)
     ]
     assert len(img_parts) == 1
     assert img_parts[0]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+
+@pytest.mark.asyncio
+async def test_usage_guard_uses_outbound_projected_contexts_and_preserves_proxy_defense(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Outbound wire projection prevents phantom underreport warnings while keeping real proxy guards."""
+    from astrbot.core.agent.context.config import ContextConfig
+    from astrbot.core.agent.context.manager import ContextManager
+    from astrbot.core.agent.context.token_counter import EstimateTokenCounter
+    from astrbot.core.agent.message import ThinkPart
+    from astrbot.core.agent.runners import tool_loop_agent_runner as runner_mod
+    from astrbot.core.provider.entities import TokenUsage
+
+    # Build raw unprojected history (~100k tokens of historical thinking + tool payloads)
+    raw_history = [
+        Message(
+            role="assistant",
+            content=[
+                ThinkPart(think="思" * 40_000),
+                TextPart(text="好的，我知道了。"),
+            ],
+        ),
+        Message(role="tool", tool_call_id="c1", content="数" * 120_000),
+        Message(role="user", content="现在几点了？"),
+    ]
+    projected_wire_dict = [
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "好的，我知道了。"}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "[condensed handle=h1]"},
+        {"role": "user", "content": "现在几点了？" + ("聊" * 50_000)},
+    ]
+
+    # Verify EstimateTokenCounter supports dict messages & parts directly
+    counter = EstimateTokenCounter()
+    raw_est = counter.count_tokens(raw_history)
+    wire_est = counter.count_tokens(projected_wire_dict)
+    assert raw_est > 90_000
+    assert 25_000 <= wire_est <= 35_000
+
+    class _FakeProvider:
+        def __init__(self, reported_input: int, reported_output: int = 64) -> None:
+            self.provider_config = {"id": "fake-primary"}
+            self.reported_input = reported_input
+            self.reported_output = reported_output
+
+        def get_model(self) -> str:
+            return "fake-model"
+
+        def meta(self):
+            return SimpleNamespace(id="fake-primary", type="gemini", model="fake-model")
+
+        async def text_chat(self, **kwargs):
+            resp = LLMResponse(role="assistant", completion_text="现在六点了。")
+            resp.usage = TokenUsage(
+                input_other=self.reported_input,
+                input_cached=0,
+                output=self.reported_output,
+            )
+            resp.context_token_usage = self.reported_input + self.reported_output
+            return resp
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        runner_mod.logger,
+        "warning",
+        lambda msg, *args, **kw: warnings.append(msg % args if args else str(msg)),
+    )
+    runner_mod.ToolLoopAgentRunner._suspect_usage_warn_at.clear()
+
+    # Case 1: Wire-projected turn reports accurate 30_000 tokens (vs raw 96_000).
+    # Must NOT trip underreport_suspect, warn, or inflate conversation.token_usage!
+    conv = SimpleNamespace(cid="cid-proj-1", token_usage=0)
+    req = ProviderRequest(prompt="现在几点了？", conversation=conv)
+    runner = ToolLoopAgentRunner()
+    await runner.reset(
+        provider=_FakeProvider(reported_input=30_000),
+        request=req,
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=False,
+    )
+    runner.run_context.messages = list(raw_history)
+    orig_recorded = runner._recorded_responses
+
+    async def projected_recorded(payload, *, contexts, streaming, **kwargs):
+        async for item in orig_recorded(
+            payload, contexts=projected_wire_dict, streaming=streaming, **kwargs
+        ):
+            yield item
+
+    runner._recorded_responses = projected_recorded  # type: ignore[method-assign]
+    _ = [r async for r in runner.step()]
+
+    assert not any("Suspect provider token usage" in w for w in warnings)
+    assert runner.stats.current_context_tokens == 30_000
+    assert conv.token_usage == 30_064
+    # Next turn ContextManager.process must trust validated wire token_usage without overriding to raw_est
+    mgr = ContextManager(ContextConfig(max_context_tokens=150_000))
+    mgr.allow_underreport_guard = not runner._has_outbound_context_projection()
+    assert mgr.allow_underreport_guard is False
+    assert (
+        mgr._count_context_tokens(raw_history, trusted_token_usage=conv.token_usage)
+        == 30_064
+    )
+
+    # Case 2: Genuinely underreporting proxy (reports 500 vs actual 30_000 wire payload)
+    # MUST STILL trip underreport_suspect and guard at the actual wire estimate (~30k, NOT raw 96k)!
+    warnings.clear()
+    runner_mod.ToolLoopAgentRunner._suspect_usage_warn_at.clear()
+    conv2 = SimpleNamespace(cid="cid-proj-2", token_usage=0)
+    req2 = ProviderRequest(prompt="现在几点了？", conversation=conv2)
+    runner2 = ToolLoopAgentRunner()
+    await runner2.reset(
+        provider=_FakeProvider(reported_input=500),
+        request=req2,
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=False,
+    )
+    runner2.run_context.messages = list(raw_history)
+    orig_recorded2 = runner2._recorded_responses
+
+    async def projected_recorded2(payload, *, contexts, streaming, **kwargs):
+        async for item in orig_recorded2(
+            payload, contexts=projected_wire_dict, streaming=streaming, **kwargs
+        ):
+            yield item
+
+    runner2._recorded_responses = projected_recorded2  # type: ignore[method-assign]
+    _ = [r async for r in runner2.step()]
+
+    assert any("Suspect provider token usage" in w for w in warnings)
+    assert conv2.token_usage == wire_est
+    assert conv2.token_usage < raw_est // 2
+
+    # Case 3: Inter-round outbound shrinking (e.g., HD image evicted between rounds)
+    # must NOT falsely trip non_monotonic_suspect when outbound wire estimate drops.
+    warnings.clear()
+    runner_mod.ToolLoopAgentRunner._suspect_usage_warn_at.clear()
+    conv3 = SimpleNamespace(cid="cid-proj-3", token_usage=0)
+    smaller_wire = [
+        {"role": "assistant", "content": "好的。"},
+        {"role": "user", "content": "聊" * 40_000},
+    ]
+    smaller_est = counter.count_tokens(smaller_wire)
+    assert smaller_est < wire_est
+    req3 = ProviderRequest(prompt="现在几点了？", conversation=conv3)
+    runner3 = ToolLoopAgentRunner()
+    await runner3.reset(
+        provider=_FakeProvider(reported_input=smaller_est),
+        request=req3,
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=False,
+    )
+    runner3.run_context.messages = list(raw_history)
+    runner3._last_reported_input_tokens = wire_est
+    runner3._last_effective_input_tokens = wire_est
+    runner3._last_outbound_local_est = wire_est
+    runner3._pending_appended_tokens = 1200
+    orig_recorded3 = runner3._recorded_responses
+
+    async def projected_recorded3(payload, *, contexts, streaming, **kwargs):
+        async for item in orig_recorded3(
+            payload, contexts=smaller_wire, streaming=streaming, **kwargs
+        ):
+            yield item
+
+    runner3._recorded_responses = projected_recorded3  # type: ignore[method-assign]
+    _ = [r async for r in runner3.step()]
+
+    assert not any("Suspect provider token usage" in w for w in warnings)
+    assert runner3.stats.current_context_tokens == smaller_est
+    assert conv3.token_usage == smaller_est + 64

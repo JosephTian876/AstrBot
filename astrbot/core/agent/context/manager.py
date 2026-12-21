@@ -28,6 +28,7 @@ class ContextManager:
         self.config = config
         self.revision = 0
         self.extra_overhead_tokens: int = 0
+        self.allow_underreport_guard: bool = True
 
         self.token_counter = config.custom_token_counter or EstimateTokenCounter()
         self.truncator = ContextTruncator()
@@ -60,14 +61,14 @@ class ContextManager:
         Returns:
             Estimated or trusted token count.
         """
-        if (
-            type(self.token_counter) is EstimateTokenCounter
-            and self.extra_overhead_tokens > 0
+        if type(self.token_counter) is EstimateTokenCounter and (
+            self.extra_overhead_tokens > 0 or not self.allow_underreport_guard
         ):
             return self.token_counter.count_tokens(
                 messages,
                 trusted_token_usage,
                 extra_overhead_tokens=self.extra_overhead_tokens,
+                allow_underreport_guard=self.allow_underreport_guard,
             )
         return self.token_counter.count_tokens(messages, trusted_token_usage)
 
