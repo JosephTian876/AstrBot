@@ -3,6 +3,7 @@ import re
 import time
 import traceback
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 from astrbot.core import file_token_service, html_renderer, logger
 from astrbot.core.i18n import get_config_locale, translate
@@ -23,6 +24,7 @@ from ..stage import Stage, register_stage, registered_stages
 class ResultDecorateStage(Stage):
     async def initialize(self, ctx: PipelineContext) -> None:
         self.ctx = ctx
+        self._stream_pre_send_hook_warned = False
         self.reply_prefix = ctx.astrbot_config["platform_settings"]["reply_prefix"]
         self.reply_with_mention = ctx.astrbot_config["platform_settings"][
             "reply_with_mention"
@@ -150,11 +152,14 @@ class ResultDecorateStage(Stage):
                     text += comp.text
 
             if isinstance(self.content_safe_check_stage, ContentSafetyCheckStage):
-                async for _ in self.content_safe_check_stage.process(
-                    event,
-                    check_text=text,
-                ):
-                    yield
+                async with aclosing(
+                    self.content_safe_check_stage.process(
+                        event,
+                        check_text=text,
+                    )
+                ) as checks:
+                    async for _ in checks:
+                        yield
 
         # 发送消息前事件钩子
         handlers = star_handlers_registry.get_handlers_by_event_type(
@@ -167,10 +172,17 @@ class ResultDecorateStage(Stage):
                     f"hook(on_decorating_result) -> {star_map[handler.handler_module_path].name} - {handler.handler_name}",
                 )
                 if is_stream:
-                    logger.warning(
-                        "Plugins that depend on the pre-send event hook may not work "
-                        "correctly when streaming output is enabled.",
-                    )
+                    if not getattr(self, "_stream_pre_send_hook_warned", False):
+                        self._stream_pre_send_hook_warned = True
+                        logger.warning(
+                            "Plugins that depend on the pre-send event hook may not work "
+                            "correctly when streaming output is enabled.",
+                        )
+                    else:
+                        logger.debug(
+                            "Plugins that depend on the pre-send event hook may not work "
+                            "correctly when streaming output is enabled.",
+                        )
                 with plugin_scope(star_map[handler.handler_module_path].plugin_id):
                     await handler.handler(event)
 

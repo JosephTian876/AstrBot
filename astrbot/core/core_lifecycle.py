@@ -46,6 +46,7 @@ from astrbot.core.umop_config_router import UmopConfigRouter
 from astrbot.core.updater import AstrBotUpdater
 from astrbot.core.utils.event_loop_diagnostics import (
     create_event_loop_diagnostic_tasks,
+    install_windows_proactor_exception_filter,
 )
 from astrbot.core.utils.llm_metadata import update_llm_metadata
 from astrbot.core.utils.migra_helper import migra
@@ -69,6 +70,8 @@ class AstrBotCoreLifecycle:
         self.log_broker = log_broker  # 初始化日志代理
         self.astrbot_config = astrbot_config  # 初始化配置
         self.db = db  # 初始化数据库
+        self.host_task: asyncio.Task | None = None
+        self.shutdown_requested = False
 
         self.subagents: SubAgentService | None = None
         self.agent_configs = AgentConfigStore(db)
@@ -160,6 +163,8 @@ class AstrBotCoreLifecycle:
             )
         else:
             LogManager.configure_logger(logger, self.astrbot_config)
+
+        install_windows_proactor_exception_filter(asyncio.get_running_loop())
 
         await self.db.initialize()
         button_callback_db_path = getattr(self.db, "db_path", None)

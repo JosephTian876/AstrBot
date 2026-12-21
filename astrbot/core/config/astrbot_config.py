@@ -221,7 +221,7 @@ class AstrBotConfig(dict):
                 logger.info("Config key missing; added default.")
                 new_conf[key] = copy.deepcopy(value)
                 has_new = True
-            elif conf[key] is None:
+            elif conf[key] is None and value is not None:
                 # 配置项为 None，使用默认值
                 new_conf[key] = copy.deepcopy(value)
                 has_new = True

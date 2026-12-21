@@ -1,186 +1,200 @@
 from __future__ import annotations
 
+import asyncio
 import os
-import shutil
 import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator, Callable
+
     import faiss
-
-# ── Faiss C++ fopen() 在 Windows 上使用 ANSI codepage ──
-# Python 传给 Faiss 的路径是 UTF-8 字节，但 Windows fopen 期望 ANSI 编码，
-# 导致含非 ASCII 字符的路径（如 C:\Users\中文用户名\...）被解读为乱码而失败。
-# 本模块通过"纯 ASCII 临时文件桥接"规避此问题。
-
-
-def _needs_bridge(path: str) -> bool:
-    """判断是否需要 ASCII 临时文件桥接。"""
-    return os.name == "nt" and not path.isascii()
-
-
-def _safe_temp_dir() -> str:
-    """返回保证纯 ASCII 且可写的临时目录，用于 Faiss I/O 桥接。
-
-    优先级:
-    1. %SystemRoot%\\Temp（Windows 系统临时目录）
-    2. tempfile.gettempdir()（当其为纯 ASCII 时）
-    3. 非 Windows 平台使用 tempfile.gettempdir()
-    """
-    if os.name == "nt":
-        root = os.environ.get("SystemRoot", r"C:\Windows")
-        temp_dir = os.path.join(root, "Temp")
-        if (
-            temp_dir.isascii()
-            and os.path.isdir(temp_dir)
-            and os.access(temp_dir, os.W_OK)
-        ):
-            return temp_dir
-
-        tmp = tempfile.gettempdir()
-        if tmp.isascii():
-            return tmp
-
-        raise OSError(
-            "_safe_temp_dir: 无法找到可写的纯 ASCII 临时目录。"
-            f" 检查过 SystemRoot\\Temp={temp_dir}, gettempdir={tmp}"
-        )
-
-    return tempfile.gettempdir()
-
-
-def _make_temp_file(prefix: str) -> str:
-    """创建用于 Faiss 桥接的临时文件，返回路径。"""
-    safe_dir = _safe_temp_dir()
-    fd, path = tempfile.mkstemp(prefix=f"{prefix}_", suffix=".faiss", dir=safe_dir)
-    os.close(fd)
-    return path
 
 
 class EmbeddingStorage:
+    """Publish complete FAISS snapshots while searches use the last good one."""
+
     def __init__(self, dimension: int, path: str | None = None) -> None:
         try:
             import faiss
-        except ImportError:
+        except ImportError as exc:
             raise ImportError(
-                "faiss 未安装。请使用 'pip install faiss-cpu' 或 'pip install faiss-gpu' 安装。",
-            )
+                "Install faiss-cpu or faiss-gpu to use vector search."
+            ) from exc
+
         self.dimension = dimension
         self.path = path
-        self.index = None
+        self._writer = asyncio.Lock()
         if path and os.path.exists(path):
             self.index = self._read_index(path)
+            if self.index.d != dimension:
+                raise ValueError(
+                    "The stored index and embedding provider dimensions differ"
+                )
         else:
             if dimension <= 0:
                 raise ValueError(
                     f"无效的嵌入向量维度: {dimension}。请检查该知识库使用的 Embedding "
                     "Provider 是否正确配置了 embedding_dimensions。",
                 )
-            base_index = faiss.IndexFlatL2(dimension)
-            self.index = faiss.IndexIDMap(base_index)
+            self.index = faiss.IndexIDMap(faiss.IndexFlatL2(dimension))
 
     @staticmethod
     def _read_index(path: str) -> faiss.Index:
-        """读取 Faiss 索引，兼容含非 ASCII 字符的 Windows 路径。"""
+        """Use Python file handles so Windows Unicode paths need no temporary bridge."""
         import faiss
 
-        try:
-            return faiss.read_index(path)
-        except RuntimeError:
-            if not _needs_bridge(path):
-                raise
-
-        tmp = _make_temp_file("_faiss_read")
-        try:
-            shutil.copy2(path, tmp)
-            return faiss.read_index(tmp)
-        finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+        with open(path, "rb") as stream:
+            return faiss.read_index(faiss.PyCallbackIOReader(stream.read))
 
     @staticmethod
     def _write_index(index: faiss.Index, path: str) -> None:
-        """保存 Faiss 索引，兼容含非 ASCII 字符的 Windows 路径。"""
+        """Flush a private staged file before making it eligible for publication."""
         import faiss
 
-        dirname = os.path.dirname(path)
-        if dirname:
-            os.makedirs(dirname, exist_ok=True)
+        with open(path, "wb") as stream:
+            faiss.write_index(index, faiss.PyCallbackIOWriter(stream.write))
+            stream.flush()
+            os.fsync(stream.fileno())
 
-        if not _needs_bridge(path):
-            faiss.write_index(index, path)
-            return
+    async def _publish(self, prepare: Callable[[], faiss.Index | None]) -> None:
+        """Serialize writers, keep readers on the old snapshot, and drain cancellation."""
+        staged: Path | None = None
+        if self.path:
+            folder = Path(self.path).parent
+            folder.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".faiss-", suffix=".tmp", dir=folder)
+            os.close(fd)
+            staged = Path(name)
 
-        tmp = _make_temp_file("_faiss_write")
+        def build() -> faiss.Index | None:
+            candidate = prepare()
+            if candidate is not None and staged is not None:
+                self._write_index(candidate, str(staged))
+            return candidate
+
         try:
-            faiss.write_index(index, tmp)
-            shutil.move(tmp, path)
+            worker = asyncio.create_task(asyncio.to_thread(build))
+            try:
+                candidate = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # Wait for the file handle to close before cleanup, even on Windows.
+                await asyncio.gather(worker, return_exceptions=True)
+                raise
+            if candidate is None:
+                return
+            if staged is not None and self.path:
+                os.replace(staged, self.path)
+                staged = None
+            self.index = candidate
         finally:
-            if os.path.exists(tmp):
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+            if staged is not None:
+                staged.unlink(missing_ok=True)
 
     async def insert(self, vector: np.ndarray, id: int) -> None:
-        """插入向量"""
-        assert self.index is not None, "FAISS index is not initialized."
-        if vector.shape[0] != self.dimension:
-            raise ValueError(
-                f"向量维度不匹配, 期望: {self.dimension}, 实际: {vector.shape[0]}",
-            )
-        self.index.add_with_ids(vector.reshape(1, -1), np.array([id], dtype=np.int64))
-        await self.save_index()
+        """Insert one vector using the same checks and commit as a batch.
+
+        Args:
+            vector: A single embedding.
+            id: The matching document store row ID.
+        """
+        await self._insert_vectors(vector.reshape(1, -1), [id])
 
     async def insert_batch(self, vectors: np.ndarray, ids: list[int]) -> None:
-        """批量插入向量"""
-        assert self.index is not None, "FAISS index is not initialized."
-        if len(vectors.shape) != 2:
-            raise ValueError(
-                f"向量必须是二维数组, 当前维度: {len(vectors.shape)}",
-            )
-        if vectors.shape[1] != self.dimension:
-            raise ValueError(
-                f"向量维度不匹配, 期望: {self.dimension}, 实际: {vectors.shape[1]}",
-            )
-        self.index.add_with_ids(vectors, np.array(ids, dtype=np.int64))
-        await self.save_index()
+        """Append vectors without exposing a partially updated live index.
+
+        Args:
+            vectors: A two-dimensional matrix of finite embeddings.
+            ids: The matching distinct document store row IDs.
+        """
+        await self._insert_vectors(vectors, ids)
+
+    async def _insert_vectors(self, vectors: np.ndarray, ids: list[int]) -> None:
+        # Plugins may serialize both public entry points with the same lock.
+        import faiss
+
+        if (
+            vectors.shape != (len(ids), self.dimension)
+            or not np.isfinite(vectors).all()
+        ):
+            raise ValueError("Invalid embedding matrix shape or non-finite value")
+        if not ids:
+            return
+        row_ids = np.asarray(ids, dtype=np.int64)
+
+        def append() -> faiss.Index:
+            existing = faiss.vector_to_array(self.index.id_map)
+            if len(set(ids)) != len(ids) or np.isin(row_ids, existing).any():
+                raise ValueError("Duplicate vector ID")
+            candidate = faiss.clone_index(self.index)
+            candidate.add_with_ids(vectors, row_ids)
+            return candidate
+
+        async with self._writer:
+            await self._publish(append)
 
     async def search(self, vector: np.ndarray, k: int) -> tuple:
-        """搜索向量
+        """Search one immutable snapshot without blocking the event loop.
 
-        接受 1D (d,) 或 2D (1, d) 向量，自动展平为 Faiss 期望的 (1, d)。
+        Args:
+            vector: Query embedding.
+            k: Number of nearest neighbors.
+
+        Returns:
+            Distances and document row IDs.
         """
-        assert self.index is not None, "FAISS index is not initialized."
         vector = np.asarray(vector, dtype=np.float32).ravel()
-        if vector.shape[0] != self.dimension:
-            raise ValueError(
-                f"向量维度不匹配, 期望: {self.dimension}, 实际: {vector.shape[0]}",
-            )
-        distances, indices = self.index.search(vector.reshape(1, -1), k)
-        return distances, indices
+        if vector.size != self.dimension or not np.isfinite(vector).all():
+            raise ValueError("Invalid query vector")
+        return await asyncio.to_thread(self.index.search, vector.reshape(1, -1), k)
+
+    @asynccontextmanager
+    async def removing(self, ids: list[int]) -> AsyncIterator[None]:
+        """Keep the original snapshot available until associated document deletion commits.
+
+        Args:
+            ids: Document store row IDs to remove.
+        """
+        import faiss
+
+        if not ids:
+            yield
+            return
+
+        async with self._writer:
+            previous = self.index
+
+            def remove() -> faiss.Index | None:
+                row_ids = np.asarray(ids, dtype=np.int64)
+                if not np.isin(row_ids, faiss.vector_to_array(previous.id_map)).any():
+                    return None
+                candidate = faiss.clone_index(previous)
+                candidate.remove_ids(row_ids)
+                return candidate
+
+            await self._publish(remove)
+            try:
+                yield
+            except (Exception, asyncio.CancelledError):
+                if self.index is not previous:
+                    await self._publish(lambda: previous)
+                raise
 
     async def delete(self, ids: list[int]) -> None:
-        """删除向量
+        """Remove existing vectors, ignoring IDs that are already absent.
 
-        删除不存在的 ID 时 Faiss 会抛 RuntimeError。
-        由于 remove_ids 为幂等操作，此处忽略该错误。
+        Args:
+            ids: Document store row IDs.
         """
-        assert self.index is not None, "FAISS index is not initialized."
-        try:
-            self.index.remove_ids(np.array(ids, dtype=np.int64))
-        except RuntimeError:
-            # 幂等：删除已不存在的 ID，安全忽略
+        async with self.removing(ids):
             pass
-        await self.save_index()
 
     async def save_index(self) -> None:
-        """保存索引（兼容含非 ASCII 字符的 Windows 路径）"""
-        if self.index is None or not self.path:
-            return
-        self._write_index(self.index, self.path)
+        """Atomically save the current snapshot on the destination filesystem."""
+        if self.path:
+            async with self._writer:
+                await self._publish(lambda: self.index)

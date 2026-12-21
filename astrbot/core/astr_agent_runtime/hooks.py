@@ -49,16 +49,31 @@ class MainAgentHooks(BaseAgentRunHooks[AstrAgentContext]):
             context_observer=self._context_observer,
         )
 
+    @staticmethod
+    def _sync_reasoning_extra(
+        run_context: ContextWrapper[AstrAgentContext],
+        llm_response: Any,
+    ) -> None:
+        run_context.context.event.set_extra(
+            "_llm_reasoning_content", llm_response.reasoning_content or None
+        )
+
     async def on_llm_response(self, run_context, llm_response) -> None:
-        if llm_response.reasoning_content:
-            # we will use this in result_decorate stage to inject reasoning content to chain
-            run_context.context.event.set_extra(
-                "_llm_reasoning_content", llm_response.reasoning_content
-            )
+        self._sync_reasoning_extra(run_context, llm_response)
 
         await call_event_hook(
             run_context.context.event,
             EventType.OnLLMResponseEvent,
+            llm_response,
+            context_observer=self._context_observer,
+        )
+
+    async def on_llm_response_intermediate(self, run_context, llm_response) -> None:
+        self._sync_reasoning_extra(run_context, llm_response)
+
+        await call_event_hook(
+            run_context.context.event,
+            EventType.OnLLMResponseIntermediateEvent,
             llm_response,
             context_observer=self._context_observer,
         )

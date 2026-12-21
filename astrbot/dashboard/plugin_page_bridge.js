@@ -462,6 +462,32 @@
       sseHandlers.delete(subscriptionId);
       return makeRequest("sse:unsubscribe", { subscriptionId });
     },
+    navigatePluginView(plugin, page, query) {
+      if (context?.target && context.target !== "plugin_page") {
+        return Promise.reject(
+          Object.assign(
+            new Error(
+              "Cross-plugin navigation is only available in plugin pages.",
+            ),
+            { code: "UNSUPPORTED_CAPABILITY" },
+          ),
+        );
+      }
+      return makeRequest("navigate-plugin-view", {
+        plugin,
+        page,
+        ...(query !== undefined ? { query } : {}),
+      });
+    },
+    navigatePluginConfig(plugin, path) {
+      if (context?.target !== "plugin_page" || !context?.supportsConfigNavigation) {
+        return Promise.reject(Object.assign(
+          new Error("The host cannot open plugin settings from this view."),
+          { code: "UNSUPPORTED_CAPABILITY" },
+        ));
+      }
+      return makeRequest("navigate-plugin-config", { plugin, path });
+    },
   };
 
   // "Views" is the preferred naming; AstrBotPluginPage stays as an alias.

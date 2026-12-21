@@ -2,13 +2,14 @@ import asyncio
 import inspect
 import itertools
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable
 from typing import Any, cast
 
 from aiocqhttp import CQHttp, Event
-from aiocqhttp.exceptions import ActionFailed
+from aiocqhttp.exceptions import ApiNotAvailable
 from quart import websocket
 
 from astrbot.api import logger
@@ -22,26 +23,87 @@ from astrbot.api.platform import (
     PlatformMetadata,
 )
 from astrbot.core.platform.astr_message_event import MessageSesion
+from astrbot.core.platform.platform import PlatformStatus, PlatformUnavailableError
+from astrbot.core.utils.quoted_message.chain_parser import (
+    extract_xml_card_preview,
+    parse_multimsg_xml_card,
+)
 
 from ...register import register_platform_adapter
 from .aiocqhttp_message_event import *
-from .aiocqhttp_message_event import AiocqhttpMessageEvent
+from .aiocqhttp_message_event import AiocqhttpMessageEvent, OneBotSendAttempt
 
 
-class _SafeCQHttp(CQHttp):
-    """CQHttp subclass that removes reverse-WS API clients only by connection identity.
-
-    Upstream aiocqhttp deletes ``self._wsr_api_clients[self_id]`` unconditionally on
-    disconnect. During a half-open reconnect where the new connection registers before
-    the old handler exits, that evicts the active connection and leaves outbound API
-    calls failing with ``ApiNotAvailable`` until restart or another reconnect.
-    """
-
+class _ReverseClient(CQHttp):
     def _remove_wsr_api_client(self) -> None:
-        ws = websocket._get_current_object()
-        self_id = websocket.headers["X-Self-ID"]
-        if self._wsr_api_clients.get(self_id) is ws:
-            del self._wsr_api_clients[self_id]
+        # A peer can reconnect before the previous handler reaches its finally.
+        current = self._wsr_api_clients.get(websocket.headers["X-Self-ID"])
+        if current is websocket._get_current_object():
+            super()._remove_wsr_api_client()
+            if not self._wsr_api_clients:
+                logger.info("OneBot API disconnected, waiting for the reverse client.")
+
+    @property
+    def connected(self) -> bool:
+        """Check that a peer can both deliver events and receive actions."""
+        return any(
+            ws.headers["X-Self-ID"] in self._wsr_api_clients
+            for ws in self._wsr_event_clients
+        )
+
+
+def _patch_aiocqhttp_result_store() -> None:
+    """Guard aiocqhttp's ResultStore.add against done futures crashing /ws.
+
+    Upstream aiocqhttp calls ``future.set_result(result)`` without checking
+    ``future.done()``. When a OneBot API call is cancelled or times out just
+    before its echo arrives (before ``ResultStore.fetch``'s ``finally`` runs),
+    or when a duplicate echo arrives, ``asyncio.InvalidStateError`` escapes the
+    reverse WebSocket receive loop and tears down the entire connection.
+    """
+    try:
+        from aiocqhttp.api_impl import ResultStore
+    except ImportError:
+        return
+
+    if not isinstance(ResultStore, type):
+        return
+
+    if getattr(ResultStore.add, "_astrbot_guarded", False) is True:
+        return
+
+    original_add = ResultStore.add
+    original_func = getattr(original_add, "__func__", None)
+
+    def _safe_add(cls: type[Any], result: Any) -> None:
+        if not isinstance(result, dict):
+            return
+        echo = result.get("echo")
+        if not isinstance(echo, dict):
+            return
+        seq = echo.get("seq")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return
+        futures = getattr(cls, "_futures", None)
+        future = futures.get(seq) if isinstance(futures, dict) else None
+        if future is not None and future.done():
+            logger.debug(
+                "[aiocqhttp] Ignoring API echo for already-finished future (seq=%s).",
+                seq,
+            )
+            return
+        try:
+            if original_func is not None:
+                original_func(cls, result)
+            else:
+                original_add(result)
+        except asyncio.InvalidStateError:
+            logger.debug(
+                "[aiocqhttp] Ignoring InvalidStateError while storing API echo."
+            )
+
+    _safe_add._astrbot_guarded = True  # type: ignore[attr-defined]
+    ResultStore.add = classmethod(_safe_add)  # type: ignore[method-assign]
 
 
 @register_platform_adapter(
@@ -69,7 +131,8 @@ class AiocqhttpAdapter(Platform):
             support_streaming_message=False,
         )
 
-        self.bot = _SafeCQHttp(
+        _patch_aiocqhttp_result_store()
+        self.bot = _ReverseClient(
             use_ws_reverse=True,
             import_name="aiocqhttp",
             api_timeout_sec=180,
@@ -86,7 +149,7 @@ class AiocqhttpAdapter(Platform):
                     return
                 await self.handle_msg(abm)
             except Exception as e:
-                logger.exception(f"Handle request message failed: {e}")
+                logger.error("OneBot request message failed (%s)", type(e).__name__)
                 return
 
         @self.bot.on_notice()
@@ -96,7 +159,7 @@ class AiocqhttpAdapter(Platform):
                 if abm:
                     await self.handle_msg(abm)
             except Exception as e:
-                logger.exception(f"Handle notice message failed: {e}")
+                logger.error("OneBot notice message failed (%s)", type(e).__name__)
                 return
 
         @self.bot.on_message("group")
@@ -106,7 +169,7 @@ class AiocqhttpAdapter(Platform):
                 if abm:
                     await self.handle_msg(abm)
             except Exception as e:
-                logger.exception(f"Handle group message failed: {e}")
+                logger.error("OneBot group message failed (%s)", type(e).__name__)
                 return
 
         @self.bot.on_message("private")
@@ -116,12 +179,19 @@ class AiocqhttpAdapter(Platform):
                 if abm:
                     await self.handle_msg(abm)
             except Exception as e:
-                logger.exception(f"Handle private message failed: {e}")
+                logger.error("OneBot private message failed (%s)", type(e).__name__)
                 return
 
         @self.bot.on_websocket_connection
         def on_websocket_connection(_) -> None:
             logger.info("aiocqhttp(OneBot v11) 适配器已连接。")
+
+    def get_stats(self) -> dict:
+        """Report a waiting listener separately from a connected OneBot peer."""
+        stats = super().get_stats()
+        if self.status == PlatformStatus.RUNNING and not self.bot.connected:
+            stats["status"] = PlatformStatus.PENDING.value
+        return stats
 
     async def send_by_session(
         self,
@@ -133,17 +203,24 @@ class AiocqhttpAdapter(Platform):
             session_id = session.session_id.split("_")[-1]
         else:
             session_id = session.session_id
-        await AiocqhttpMessageEvent.send_message(
-            bot=self.bot,
-            message_chain=message_chain,
-            event=None,  # 这里不需要 event，因为是通过 session 发送的
-            is_group=is_group,
-            session_id=session_id,
-        )
+        attempts: list[OneBotSendAttempt] = []
+        try:
+            await AiocqhttpMessageEvent.send_message(
+                bot=self.bot,
+                message_chain=message_chain,
+                is_group=is_group,
+                session_id=session_id,
+                attempts=attempts,
+            )
+        except ApiNotAvailable as exc:
+            # A failed later segment cannot rule out partial delivery.
+            if len(attempts) == 1 and attempts[0].state == "unavailable":
+                raise PlatformUnavailableError("OneBot route unavailable") from exc
+            raise
         await super().send_by_session(session, message_chain)
 
     async def convert_message(self, event: Event) -> AstrBotMessage | None:
-        logger.debug(f"[aiocqhttp] RawMessage {event}")
+        logger.debug("Received OneBot event")
 
         if event["post_type"] == "message":
             abm = await self._convert_handle_message_event(event)
@@ -247,12 +324,8 @@ class AiocqhttpAdapter(Platform):
 
         message_str = ""
         if not isinstance(event.message, list):
-            err = f"aiocqhttp: 无法识别的消息类型: {event.message!s}，此条消息将被忽略。如果您在使用 go-cqhttp，请将其配置文件中的 message.post-format 更改为 array。"
+            err = f"aiocqhttp: 无法识别的消息类型: {type(event.message).__name__}，此条消息将被忽略。如果您在使用 go-cqhttp，请将其配置文件中的 message.post-format 更改为 array。"
             logger.critical(err)
-            try:
-                await self.bot.send(event, err)
-            except BaseException as e:
-                logger.error(f"回复消息失败: {e}")
             raise ValueError(err)
 
         # 按消息段类型类型适配
@@ -310,18 +383,109 @@ class AiocqhttpAdapter(Platform):
                                 a = File(name=file_name, url=file_url)
                                 abm.message.append(a)
                             else:
-                                logger.error(f"获取文件失败: {ret}")
+                                raise ValueError("Missing file URL")
+                        except Exception as exc:
+                            logger.warning(
+                                "OneBot file unavailable (%s)", type(exc).__name__
+                            )
+                            abm.message.append(Unknown(text="[File unavailable]"))
 
-                        except ActionFailed as e:
-                            logger.error(f"获取文件失败: {e}，此消息段将被忽略。")
-                        except BaseException as e:
-                            logger.error(f"获取文件失败: {e}，此消息段将被忽略。")
+            elif t == "image":
+                for m in m_group:
+                    data = dict(m.get("data") or {})
+                    raw_url = data.get("url")
+                    raw_file = data.get("file")
+                    has_usable_url = isinstance(
+                        raw_url, str
+                    ) and raw_url.strip().lower().startswith(
+                        ("http://", "https://", "base64://", "data:image/", "file://")
+                    )
+                    has_local_file = False
+                    if isinstance(raw_file, str) and raw_file.strip():
+                        stripped_file = raw_file.strip()
+                        if stripped_file.lower().startswith(
+                            (
+                                "http://",
+                                "https://",
+                                "base64://",
+                                "data:image/",
+                                "file://",
+                            )
+                        ):
+                            has_local_file = True
+                        else:
+                            try:
+                                has_local_file = os.path.isfile(stripped_file)
+                            except OSError:
+                                has_local_file = False
+
+                    if (
+                        not has_usable_url
+                        and not has_local_file
+                        and isinstance(raw_file, str)
+                        and raw_file.strip()
+                    ):
+                        try:
+                            img_ret = await self.bot.call_action(
+                                action="get_image",
+                                file=raw_file.strip(),
+                                **routing_params,
+                            )
+                            if isinstance(img_ret, dict):
+                                payload = (
+                                    img_ret.get("data")
+                                    if isinstance(img_ret.get("data"), dict)
+                                    else img_ret
+                                )
+                                resolved_url = payload.get("url")
+                                resolved_b64 = payload.get("base64")
+                                resolved_file = payload.get("file")
+                                if (
+                                    isinstance(resolved_url, str)
+                                    and resolved_url.strip()
+                                ):
+                                    data["url"] = resolved_url.strip()
+                                elif (
+                                    isinstance(resolved_b64, str)
+                                    and resolved_b64.strip()
+                                ):
+                                    b64_val = resolved_b64.strip()
+                                    if not b64_val.lower().startswith(
+                                        ("base64://", "data:image/")
+                                    ):
+                                        b64_val = f"base64://{b64_val}"
+                                    data["url"] = b64_val
+                                    data["file"] = b64_val
+                                elif (
+                                    isinstance(resolved_file, str)
+                                    and resolved_file.strip()
+                                ):
+                                    data["file"] = resolved_file.strip()
+                        except Exception as exc:
+                            logger.debug(
+                                "OneBot get_image lookup failed (%s)",
+                                type(exc).__name__,
+                            )
+                    try:
+                        abm.message.append(ComponentTypes[t](**data))
+                    except Exception as exc:
+                        logger.warning(
+                            "Unsupported OneBot segment (%s)", type(exc).__name__
+                        )
+                        abm.message.append(
+                            Unknown(text="[Unsupported message segment]")
+                        )
 
             elif t == "reply":
                 for m in m_group:
-                    if not get_reply:
-                        a = ComponentTypes[t](**m["data"])
-                        abm.message.append(a)
+                    reply_id = m.get("data", {}).get("id")
+                    if (
+                        not isinstance(reply_id, (int, str))
+                        or not str(reply_id).removeprefix("-").isdigit()
+                    ):
+                        abm.message.append(Unknown(text="[Reply unavailable]"))
+                    elif not get_reply:
+                        abm.message.append(Reply(id=reply_id))
                     else:
                         try:
                             reply_event_data = await self.bot.call_action(
@@ -333,10 +497,7 @@ class AiocqhttpAdapter(Platform):
                             reply_event_data["post_type"] = "message"
                             new_event = Event.from_payload(reply_event_data)
                             if not new_event:
-                                logger.error(
-                                    f"无法从回复消息数据构造 Event 对象: {reply_event_data}",
-                                )
-                                continue
+                                raise ValueError("Invalid reply")
                             abm_reply = await self._convert_handle_message_event(
                                 new_event,
                                 get_reply=False,
@@ -354,10 +515,11 @@ class AiocqhttpAdapter(Platform):
                             )
 
                             abm.message.append(reply_seg)
-                        except BaseException as e:
-                            logger.error(f"获取引用消息失败: {e}。")
-                            a = ComponentTypes[t](**m["data"])
-                            abm.message.append(a)
+                        except Exception as exc:
+                            logger.warning(
+                                "OneBot reply unavailable (%s)", type(exc).__name__
+                            )
+                            abm.message.append(Reply(id=reply_id))
             elif t == "at":
                 first_at_self_processed = False
                 # Accumulate @ mention text for efficient concatenation
@@ -370,7 +532,7 @@ class AiocqhttpAdapter(Platform):
                         continue
                     qq = str(qq_raw)
                     if qq == "all":
-                        abm.message.append(At(qq="all", name="全体成员"))
+                        abm.message.append(AtAll(name="全体成员"))
                         continue
                     try:
                         user_id = int(qq)
@@ -378,6 +540,7 @@ class AiocqhttpAdapter(Platform):
                         continue
 
                     nickname = ""
+                    lookup_failed = False
                     at_info = None
                     try:
                         at_info = await self.bot.call_action(
@@ -402,7 +565,8 @@ class AiocqhttpAdapter(Platform):
                                     )
                                 except Exception as e:
                                     logger.warning(
-                                        f"Failed to fetch stranger info for @ mention ({qq}): {e}; falling back to group member nickname."
+                                        "OneBot nickname lookup failed (%s)",
+                                        type(e).__name__,
                                     )
                                     stranger_info = {}
                                 nickname = (
@@ -412,25 +576,98 @@ class AiocqhttpAdapter(Platform):
                                     or ""
                                 )
                     except Exception as e:
+                        lookup_failed = True
                         logger.warning(
-                            f"Failed to fetch member info for @ mention ({qq}): {e}; keeping @ segment without nickname."
+                            "OneBot member lookup failed (%s)", type(e).__name__
                         )
 
-                    abm.message.append(At(qq=qq, name=nickname))
-                    if qq == abm.self_id and not first_at_self_processed:
+                    is_at_self = qq == abm.self_id
+                    display_name = nickname or (qq if lookup_failed else "")
+                    abm.message.append(At(qq=qq, name=display_name))
+
+                    if at_info or lookup_failed:
+                        if is_at_self and not first_at_self_processed:
+                            # 第一个@是机器人，不添加到message_str
+                            first_at_self_processed = True
+                        else:
+                            # 非第一个@机器人或@其他用户，添加到message_str
+                            at_parts.append(f" @{display_name}({qq}) ")
+                    elif is_at_self and not first_at_self_processed:
                         first_at_self_processed = True
-                    elif at_info:
-                        at_parts.append(f" @{nickname}({qq}) ")
 
                 message_str += "".join(at_parts)
             elif t == "mface":
-                continue
+                for m in m_group:
+                    data = m.get("data") if isinstance(m.get("data"), dict) else {}
+                    raw_url = data.get("url")
+                    if isinstance(raw_url, str) and raw_url.strip():
+                        url = raw_url.strip()
+                        abm.message.append(Image(file=url, url=url))
+                    else:
+                        summary = data.get("summary")
+                        if isinstance(summary, str) and summary.strip():
+                            text = summary.strip()
+                            abm.message.append(Plain(text=text))
+                            message_str += text
             elif t == "inline_keyboard":
                 logger.debug(
                     f"Ignoring unsupported aiocqhttp message segment type: {t}, "
                     f"count={sum(1 for _ in m_group)}"
                 )
                 continue
+            elif t == "forward":
+                for m in m_group:
+                    data = m.get("data") if isinstance(m.get("data"), dict) else {}
+                    try:
+                        abm.message.append(Forward(**data))
+                    except Exception as exc:
+                        logger.warning(
+                            "Unsupported OneBot forward segment (%s)",
+                            type(exc).__name__,
+                        )
+                        abm.message.append(
+                            Unknown(text="[Unsupported message segment]")
+                        )
+            elif t == "xml":
+                for m in m_group:
+                    data = m.get("data") if isinstance(m.get("data"), dict) else {}
+                    raw_xml = data.get("data") or data.get("xml")
+                    card = (
+                        parse_multimsg_xml_card(raw_xml)
+                        if isinstance(raw_xml, str)
+                        else None
+                    )
+                    if card is not None:
+                        forward_ids = card["forward_ids"]
+                        preview_text = card.get("preview_text")
+                        if forward_ids:
+                            abm.message.append(
+                                Forward(
+                                    id=forward_ids[0],
+                                    fallback_ids=forward_ids[1:] or None,
+                                    preview_text=preview_text,
+                                )
+                            )
+                        elif isinstance(preview_text, str) and preview_text.strip():
+                            abm.message.append(Plain(text=preview_text))
+                            message_str += preview_text
+                        else:
+                            abm.message.append(
+                                Unknown(text="[Unsupported message segment]")
+                            )
+                    else:
+                        xml_preview = (
+                            extract_xml_card_preview(raw_xml)
+                            if isinstance(raw_xml, str)
+                            else None
+                        )
+                        if xml_preview:
+                            abm.message.append(Plain(text=xml_preview))
+                            message_str += xml_preview
+                        else:
+                            abm.message.append(
+                                Unknown(text="[Unsupported message segment]")
+                            )
             elif t == "markdown":
                 for m in m_group:
                     text = m["data"].get("markdown") or m["data"].get("content", "")
@@ -439,18 +676,14 @@ class AiocqhttpAdapter(Platform):
             else:
                 for m in m_group:
                     try:
-                        if t not in ComponentTypes:
-                            logger.warning(
-                                f"不支持的消息段类型，已忽略: {t}, data={m['data']}"
-                            )
-                            continue
-                        a = ComponentTypes[t](**m["data"])
-                        abm.message.append(a)
-                    except Exception as e:
-                        logger.exception(
-                            f"消息段解析失败: type={t}, data={m['data']}. {e}"
+                        abm.message.append(ComponentTypes[t](**m["data"]))
+                    except Exception as exc:
+                        logger.warning(
+                            "Unsupported OneBot segment (%s)", type(exc).__name__
                         )
-                        continue
+                        abm.message.append(
+                            Unknown(text="[Unsupported message segment]")
+                        )
 
         abm.timestamp = int(time.time())
         abm.message_str = message_str

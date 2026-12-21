@@ -4,7 +4,7 @@
 """
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from astrbot.core.db.vec_db.base import Result
 from astrbot.core.knowledge_base.kb_db_sqlite import KBSQLiteDatabase
@@ -21,6 +21,8 @@ class FusedResult:
     kb_id: str
     content: str
     score: float
+    dense_similarity: float | None = None
+    additional_sources: list["FusedResult"] = field(default_factory=list)
 
 
 class RankFusion:
@@ -172,8 +174,13 @@ class RankFusion:
 
         # 6. Keep distinct chunk text regardless of how many chunks share a document.
         fused_results = []
-        seen_contents: set[str] = set()
+        seen_contents: dict[str, FusedResult] = {}
         for identifier in sorted_ids:
+            dense_sim = (
+                vec_doc_id_to_dense[identifier].similarity
+                if identifier in vec_doc_id_to_dense
+                else None
+            )
             # 优先从稀疏检索获取完整信息
             if identifier in chunk_id_to_sparse:
                 sr = chunk_id_to_sparse[identifier]
@@ -184,6 +191,7 @@ class RankFusion:
                     kb_id=sr.kb_id,
                     content=sr.content,
                     score=fusion_scores[identifier],
+                    dense_similarity=dense_sim,
                 )
             elif identifier in vec_doc_id_to_dense:
                 # 从向量检索获取信息,需要从数据库获取块的详细信息
@@ -196,15 +204,15 @@ class RankFusion:
                     kb_id=chunk_md["kb_id"],
                     content=vec_result.data["text"],
                     score=fusion_scores[identifier],
+                    dense_similarity=dense_sim,
                 )
             else:
                 continue
 
-            if fused_result.content in seen_contents:
-                continue
-            seen_contents.add(fused_result.content)
-            fused_results.append(fused_result)
-            if len(fused_results) >= top_k:
-                break
+            if previous := seen_contents.get(fused_result.content):
+                previous.additional_sources.append(fused_result)
+            elif len(fused_results) < top_k:
+                seen_contents[fused_result.content] = fused_result
+                fused_results.append(fused_result)
 
         return fused_results

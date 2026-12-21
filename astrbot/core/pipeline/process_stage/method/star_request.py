@@ -3,6 +3,7 @@
 import traceback
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from time import monotonic
 from typing import Any
 
 from astrbot.core import logger
@@ -40,7 +41,7 @@ class StarRequestSubStage(Stage):
         if not handlers_parsed_params:
             handlers_parsed_params = {}
 
-        for handler in activated_handlers:
+        for position, handler in enumerate(activated_handlers, start=1):
             if event.is_stopped():
                 break
             params = handlers_parsed_params.get(handler.handler_full_name, {})
@@ -79,10 +80,21 @@ class StarRequestSubStage(Stage):
                 async with aclosing(wrapper):
                     while True:
                         with plugin_scope(md.plugin_id):
+                            # Exclude time spent processing downstream yields.
+                            started = monotonic()
                             try:
                                 ret = await anext(wrapper)
                             except StopAsyncIteration:
                                 break
+                            finally:
+                                elapsed = monotonic() - started
+                                if elapsed >= 1:
+                                    logger.info(
+                                        "Slow plugin handler (position=%d kind=%s elapsed_ms=%.0f)",
+                                        position,
+                                        handler_category,
+                                        elapsed * 1000,
+                                    )
                             if isinstance(ret, ProviderRequest):
                                 ret._plugin_id = md.plugin_id
                         yield ret

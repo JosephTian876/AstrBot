@@ -3,17 +3,22 @@
 协调稠密检索、稀疏检索和 Rerank,提供统一的检索接口
 """
 
+import asyncio
+import math
 import re
 import time
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from astrbot import logger
 from astrbot.core.db.vec_db.base import Result
 from astrbot.core.knowledge_base.kb_db_sqlite import KBSQLiteDatabase
-from astrbot.core.knowledge_base.retrieval.rank_fusion import RankFusion
-from astrbot.core.knowledge_base.retrieval.sparse_retriever import SparseRetriever
+from astrbot.core.knowledge_base.retrieval.rank_fusion import FusedResult, RankFusion
+from astrbot.core.knowledge_base.retrieval.sparse_retriever import (
+    SparseResult,
+    SparseRetriever,
+)
 from astrbot.core.provider.provider import RerankProvider
 
 from ..kb_helper import KBHelper
@@ -29,11 +34,27 @@ _HTTP_STATUS_TEXT_RE = re.compile(
     r"\b(?:HTTP\s*|status[_\s]*code[:=\s]*)(401|402|403)\b",
     re.IGNORECASE,
 )
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+")
-_SECRET_KV_RE = re.compile(
-    r"(?i)\b(api[_-]?key|token|secret|authorization)\s*([=:])\s*[^\s,;'\"]+"
-)
-_URL_QUERY_RE = re.compile(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]+")
+
+
+@dataclass
+class RetrievalAttempt:
+    """A single search's optional monotonic deadline and partial-result reasons."""
+
+    deadline: float | None = None
+    min_score: float = 0.0
+    failures: dict[str, str] = field(default_factory=dict)
+
+    def failed(self, stage: str, reason: str) -> None:
+        """Report a degraded search without logging queries or response bodies.
+
+        Args:
+            stage: Affected search stage.
+            reason: A short machine-readable outcome.
+        """
+        self.failures[stage] = reason
+        logger.warning(
+            "Knowledge retrieval incomplete (stage=%s reason=%s)", stage, reason
+        )
 
 
 @dataclass
@@ -90,25 +111,6 @@ def _extract_http_status(exc: BaseException) -> int | None:
             return int(match.group(1))
         current = current.__cause__ or current.__context__
     return None
-
-
-def _sanitize_error_summary(exc: BaseException, *, max_len: int = 200) -> str:
-    """Produce a concise, single-line, credential-free summary for logs.
-
-    Args:
-        exc: Exception to summarize.
-        max_len: Maximum summary length before truncation.
-
-    Returns:
-        Sanitized single-line error description.
-    """
-    text = " ".join(str(exc).split())
-    text = _BEARER_RE.sub("Bearer ***", text)
-    text = _SECRET_KV_RE.sub(r"\1\2***", text)
-    text = _URL_QUERY_RE.sub(r"\1?***", text)
-    if len(text) > max_len:
-        text = text[:max_len].rstrip() + "..."
-    return text or type(exc).__name__
 
 
 def _resolve_rerank_provider_id(
@@ -268,9 +270,67 @@ class RetrievalManager:
             provider_id: Resolved rerank provider identifier.
         """
         if self._rerank_cooldowns.pop(provider_id, None) is not None:
-            logger.info(
-                f"Rerank provider '{provider_id}' recovered after cooldown probe; re-enabling rerank."
-            )
+            logger.info("Rerank provider recovered after cooldown probe.")
+
+    async def _candidates(
+        self,
+        query: str,
+        kb_ids: list[str],
+        kb_options: dict,
+        attempt: RetrievalAttempt,
+    ) -> tuple[list[Result], list[SparseResult]]:
+        """Retrieve both signals together and drain all children before returning."""
+        dense: list[Result] = []
+        sparse: list[SparseResult] = []
+
+        async def keywords() -> None:
+            try:
+                sparse.extend(
+                    await self.sparse_retriever.retrieve(
+                        query=query, kb_ids=kb_ids, kb_options=kb_options
+                    )
+                )
+            except Exception as exc:
+                attempt.failed("keyword", type(exc).__name__)
+
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        async with asyncio.TaskGroup() as group:
+            tasks = {
+                group.create_task(
+                    self._dense_retrieve(query, kb_ids, kb_options, dense, attempt)
+                ): "semantic",
+                group.create_task(keywords()): "keyword",
+            }
+            if attempt.deadline is not None:
+                # Never abandon the only chance of finding an eligible result.
+                # Keyword ranks have no calibrated semantic relevance score.
+                _, pending = await asyncio.wait(
+                    tasks, timeout=max(0.0, attempt.deadline - loop.time())
+                )
+                while pending and not (
+                    (attempt.min_score == 0 and any(r.score > 0 for r in sparse))
+                    or any(
+                        r.similarity > 0 and r.similarity >= attempt.min_score
+                        for r in dense
+                    )
+                ):
+                    _, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                for task in pending:
+                    task.cancel()
+                    attempt.failed(tasks[task], "deadline")
+
+        dense.sort(key=lambda result: result.similarity, reverse=True)
+        logger.debug(
+            "Knowledge search completed (bases=%d semantic=%d keyword=%d elapsed_ms=%.1f)",
+            len(kb_ids),
+            len(dense),
+            len(sparse),
+            (loop.time() - started) * 1000,
+        )
+        return dense, sparse
 
     async def retrieve(
         self,
@@ -280,25 +340,23 @@ class RetrievalManager:
         top_k_fusion: int = 20,
         top_m_final: int = 5,
         dense_weight: float | None = None,
+        *,
+        attempt: RetrievalAttempt | None = None,
     ) -> list[RetrievalResult]:
-        """混合检索
-
-        流程:
-        1. 稠密检索 (向量相似度)
-        2. 稀疏检索 (BM25)
-        3. 结果融合 (RRF)
-        4. Rerank 重排序
+        """Run hybrid search with optional deadline-aware fallbacks.
 
         Args:
-            query: 查询文本
-            kb_ids: 知识库 ID 列表
-            top_m_final: 最终返回数量
-            enable_rerank: 是否启用 Rerank
+            query: Search text.
+            kb_ids: Authorized knowledge bases in source order.
+            kb_id_helper_map: Active stores for this search.
+            top_k_fusion: Maximum candidates to rerank.
+            top_m_final: Maximum final results.
+            attempt: Shared budget and partial-result diagnostics for this search.
 
         Returns:
-            List[RetrievalResult]: 检索结果列表
-
+            Ranked passages with source metadata.
         """
+        attempt = attempt or RetrievalAttempt()
         if not kb_ids:
             return []
 
@@ -313,184 +371,197 @@ class RetrievalManager:
                     "top_k_sparse": kb.top_k_sparse or 50,
                     "top_m_final": kb.top_m_final or 5,
                     "vec_db": kb_helper.vec_db,
+                    "kb_helper": kb_helper,
                     "rerank_provider_id": kb.rerank_provider_id,
                 }
                 new_kb_ids.append(kb_id)
             else:
-                logger.warning(f"知识库 ID {kb_id} 实例未找到, 已跳过该知识库的检索")
+                attempt.failed("source", "unavailable")
 
         kb_ids = new_kb_ids
 
-        # 1. 稠密检索
-        time_start = time.time()
-        dense_results = await self._dense_retrieve(
-            query=query,
-            kb_ids=kb_ids,
-            kb_options=kb_options,
+        dense_results, sparse_results = await self._candidates(
+            query, kb_ids, kb_options, attempt
         )
-        time_end = time.time()
-        logger.debug(
-            f"Dense retrieval across {len(kb_ids)} bases took {time_end - time_start:.2f}s and returned {len(dense_results)} results.",
-        )
-
-        # 2. 稀疏检索
-        time_start = time.time()
-        sparse_results = await self.sparse_retriever.retrieve(
-            query=query,
-            kb_ids=kb_ids,
-            kb_options=kb_options,
-        )
-        time_end = time.time()
-        logger.debug(
-            f"Sparse retrieval across {len(kb_ids)} bases took {time_end - time_start:.2f}s and returned {len(sparse_results)} results.",
-        )
-
-        # 3. 结果融合
-        time_start = time.time()
         fused_results = await self.rank_fusion.fuse(
             dense_results=dense_results,
             sparse_results=sparse_results,
             top_k=top_k_fusion,
             dense_weight=dense_weight,
         )
-        time_end = time.time()
-        logger.debug(
-            f"Rank fusion took {time_end - time_start:.2f}s and returned {len(fused_results)} results.",
-        )
+        if not fused_results:
+            return []
 
-        # 4. 转换为 RetrievalResult (批量获取元数据)
-        doc_ids = {fr.doc_id for fr in fused_results}
+        retrieval_results = await self._authorized_results(
+            fused_results, set(kb_ids), attempt
+        )
+        if not retrieval_results:
+            return []
+
+        # A positive relevance floor cannot be satisfied by BM25 alone. In
+        # this case reranking may still be required before any result is usable.
+        deadline = attempt.deadline
+        if attempt.min_score and not any(
+            (row.metadata["relevance_score"] or 0) >= attempt.min_score
+            for row in retrieval_results
+        ):
+            deadline = None
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            if any(option["rerank_provider_id"] for option in kb_options.values()):
+                attempt.failed("rerank", "deadline")
+            return retrieval_results[:top_m_final]
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                return await self._rerank_or_fuse(
+                    query, kb_ids, kb_options, retrieval_results, top_m_final, attempt
+                )
+        except TimeoutError:
+            attempt.failed("rerank", "deadline")
+            return retrieval_results[:top_m_final]
+
+    async def _authorized_results(
+        self,
+        fused_results: list[FusedResult],
+        allowed: set[str],
+        attempt: RetrievalAttempt,
+    ) -> list[RetrievalResult]:
+        """Retain each authorized source, including ties with exactly matching text."""
+        doc_ids = {
+            source.doc_id
+            for result in fused_results
+            for source in (result, *result.additional_sources)
+        }
         metadata_map = await self.kb_db.get_documents_with_metadata_batch(doc_ids)
 
-        retrieval_results = []
-        for fr in fused_results:
-            metadata_dict = metadata_map.get(fr.doc_id)
-            if metadata_dict:
-                retrieval_results.append(
-                    RetrievalResult(
-                        chunk_id=fr.chunk_id,
-                        doc_id=fr.doc_id,
-                        doc_name=metadata_dict["document"].doc_name,
-                        kb_id=fr.kb_id,
-                        kb_name=metadata_dict["knowledge_base"].kb_name,
-                        content=fr.content,
-                        score=fr.score,
-                        metadata={
-                            "chunk_index": fr.chunk_index,
-                            "char_count": len(fr.content),
-                        },
-                    ),
-                )
+        def source_metadata(source: FusedResult) -> dict | None:
+            record = metadata_map.get(source.doc_id)
+            if (
+                record
+                and source.kb_id in allowed
+                and record["document"].kb_id == source.kb_id
+                and record["knowledge_base"].kb_id == source.kb_id
+            ):
+                return record
+            attempt.failures["source"] = "stale"
+            return None
 
-        # 5. Rerank
-        # Resolve the rerank provider by ID on every retrieval. Vector stores
-        # cache the instance they were built with, so a provider reload would
-        # otherwise keep reranking through the terminated instance and its
-        # pre-reload endpoint, key and model.
-        first_rerank = None
-        first_rerank_provider_id = None
-        for kb_id in kb_ids:
-            try:
-                rerank_provider = await kb_id_helper_map[kb_id].get_rp()
-            except Exception as e:
-                logger.warning(
-                    f"知识库 {kb_id} 解析 Rerank Provider 失败，将跳过该知识库的重排序: {type(e).__name__}: {e}",
-                    exc_info=True,
-                )
+        retrieval_results = []
+        for result in fused_results:
+            valid = [
+                (item, record)
+                for item in (result, *result.additional_sources)
+                if (record := source_metadata(item)) is not None
+            ]
+            if not valid:
                 continue
-            if rerank_provider is not None:
-                first_rerank = rerank_provider
-                first_rerank_provider_id = kb_options.get(kb_id, {}).get(
-                    "rerank_provider_id"
+            (fr, metadata_dict), *others = valid
+            additional = [
+                {
+                    "kb_id": item.kb_id,
+                    "doc_id": item.doc_id,
+                    "chunk_id": item.chunk_id,
+                    "chunk_index": item.chunk_index,
+                    "kb_name": record["knowledge_base"].kb_name,
+                    "doc_name": record["document"].doc_name,
+                    "score": item.score,
+                }
+                for item, record in others
+            ]
+            retrieval_results.append(
+                RetrievalResult(
+                    chunk_id=fr.chunk_id,
+                    doc_id=fr.doc_id,
+                    doc_name=metadata_dict["document"].doc_name,
+                    kb_id=fr.kb_id,
+                    kb_name=metadata_dict["knowledge_base"].kb_name,
+                    content=fr.content,
+                    score=fr.score,
+                    metadata={
+                        "chunk_index": fr.chunk_index,
+                        "char_count": len(fr.content),
+                        "relevance_score": fr.dense_similarity,
+                        **({"additional_sources": additional} if additional else {}),
+                    },
+                ),
+            )
+
+        return retrieval_results
+
+    async def _rerank_or_fuse(
+        self,
+        query: str,
+        kb_ids: list[str],
+        kb_options: dict,
+        results: list[RetrievalResult],
+        top_k: int,
+        attempt: RetrievalAttempt,
+    ) -> list[RetrievalResult]:
+        """Use the first live reranker, preserving fusion on provider failure."""
+        for kb_id in kb_ids:
+            option = kb_options[kb_id]
+            try:
+                provider = await option["kb_helper"].get_rp()
+            except Exception as exc:
+                attempt.failed("rerank", type(exc).__name__)
+                continue
+            if provider is None:
+                continue
+
+            provider_id = _resolve_rerank_provider_id(
+                provider, option["rerank_provider_id"]
+            )
+            if self._is_rerank_in_cooldown(provider_id, provider, time.monotonic()):
+                attempt.failures["rerank"] = "cooldown"
+                break
+            try:
+                ranked = await self._rerank(query, results, top_k, provider)
+            except Exception as exc:
+                status = _extract_http_status(exc)
+                if status in RERANK_AUTH_BILLING_STATUS_CODES:
+                    self._record_rerank_auth_failure(
+                        provider_id, provider, status, time.monotonic()
+                    )
+                attempt.failed(
+                    "rerank", f"HTTP {status}" if status else type(exc).__name__
                 )
                 break
-        if first_rerank and retrieval_results:
-            provider_id = _resolve_rerank_provider_id(
-                first_rerank, first_rerank_provider_id
-            )
-            now = time.monotonic()
-            remaining = self._is_rerank_in_cooldown(provider_id, first_rerank, now)
-            if remaining > 0:
-                logger.debug(
-                    f"Rerank provider '{provider_id}' is in auth/billing cooldown "
-                    f"(~{int(remaining)}s remaining); skipping rerank and using fused results."
-                )
-            else:
-                try:
-                    retrieval_results = await self._rerank(
-                        query=query,
-                        results=retrieval_results,
-                        top_k=top_m_final,
-                        rerank_provider=first_rerank,
-                    )
-                    self._record_rerank_success(provider_id)
-                except Exception as e:
-                    status_code = _extract_http_status(e)
-                    summary = _sanitize_error_summary(e)
-                    if status_code in RERANK_AUTH_BILLING_STATUS_CODES:
-                        cooldown = self._record_rerank_auth_failure(
-                            provider_id, first_rerank, status_code, time.monotonic()
-                        )
-                        logger.warning(
-                            f"Rerank provider '{provider_id}' returned HTTP {status_code} "
-                            f"(auth/billing error); entering {int(cooldown)}s cooldown "
-                            f"and falling back to fused results: {summary}"
-                        )
-                    else:
-                        logger.warning(
-                            f"Rerank failed; skipping rerank and falling back to fused results: "
-                            f"{type(e).__name__}: {summary}",
-                            exc_info=True,
-                        )
-
-        return retrieval_results[:top_m_final]
+            self._record_rerank_success(provider_id)
+            return ranked
+        return results[:top_k]
 
     async def _dense_retrieve(
         self,
         query: str,
         kb_ids: list[str],
         kb_options: dict,
-    ):
-        """稠密检索 (向量相似度)
-
-        为每个知识库使用独立的向量数据库进行检索,然后合并结果。
-
-        Args:
-            query: 查询文本
-            kb_ids: 知识库 ID 列表
-            top_k: 返回结果数量
-
-        Returns:
-            List[Result]: 检索结果列表
-
-        """
-        all_results: list[Result] = []
+        all_results: list[Result],
+        attempt: RetrievalAttempt,
+    ) -> None:
+        """Append completed bases in order so cancelling a slow tail keeps earlier hits."""
         for kb_id in kb_ids:
             if kb_id not in kb_options:
                 continue
             try:
                 vec_db: FaissVecDB = kb_options[kb_id]["vec_db"]
                 dense_k = int(kb_options[kb_id]["top_k_dense"])
+                # Resolve the embedding provider by ID on every retrieval.
+                # Vector stores cache the instance they were built with, so a
+                # provider reload would otherwise keep encoding queries with the
+                # terminated instance and its pre-reload endpoint and key.
+                embedding_provider = await kb_options[kb_id]["kb_helper"].get_ep()
                 vec_results = await vec_db.retrieve(
                     query=query,
                     k=dense_k,
                     fetch_k=dense_k * 2,
                     rerank=False,  # 稠密检索阶段不进行 rerank
                     metadata_filters={"kb_id": kb_id},
+                    embedding_provider=embedding_provider,
                 )
 
                 all_results.extend(vec_results)
-            except Exception as e:
-                logger.error(
-                    f"知识库 {kb_id} 稠密检索失败: {type(e).__name__}: {e}",
-                    exc_info=True,
-                )
-                # skip the faulty KB and continue
-
-        # 按相似度排序并返回 top_k
-        all_results.sort(key=lambda x: x.similarity, reverse=True)
-        # return all_results[: len(all_results) // len(kb_ids)]
-        return all_results
+            except Exception as exc:
+                attempt.failed("semantic", type(exc).__name__)
 
     async def _rerank(
         self,
@@ -522,15 +593,30 @@ class RetrievalManager:
             documents=docs,
         )
 
-        # 更新分数并重新排序
-        reranked_list = []
-        for rerank_result in rerank_results:
-            idx = rerank_result.index
-            if idx < len(results):
-                result = results[idx]
-                result.score = rerank_result.relevance_score
-                reranked_list.append(result)
-
-        reranked_list.sort(key=lambda x: x.score, reverse=True)
-
-        return reranked_list[:top_k]
+        # Validate before replacing scores so a malformed reply cannot corrupt
+        # the original fused fallback or assign scores to the wrong document.
+        reranked: list[RetrievalResult] = []
+        seen: set[int] = set()
+        for result in rerank_results:
+            idx, score = result.index, result.relevance_score
+            if (
+                type(idx) is not int
+                or not 0 <= idx < len(results)
+                or idx in seen
+                or isinstance(score, bool)
+                or not math.isfinite(score)
+            ):
+                raise ValueError("Invalid rerank result")
+            seen.add(idx)
+            row = results[idx]
+            reranked.append(
+                replace(
+                    row,
+                    score=score,
+                    metadata={**row.metadata, "relevance_score": score},
+                )
+            )
+        if not reranked:
+            raise ValueError("Empty rerank result")
+        reranked.sort(key=lambda result: result.score, reverse=True)
+        return reranked[:top_k]

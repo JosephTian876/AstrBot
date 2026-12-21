@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Protocol
 from astrbot.core import astrbot_config, logger
 from astrbot.core.agent.message import TextPart
 from astrbot.core.i18n import get_config_locale, translate
+from astrbot.core.knowledge_base.query import extract_retrieval_query
 from astrbot.core.message.components import File, Reply
 from astrbot.core.message.mention_render import supplement_mention_display
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
@@ -23,8 +24,10 @@ from astrbot.core.utils.file_extract import extract_file_moonshotai
 from astrbot.core.utils.image_input import prepare_request_images
 from astrbot.core.utils.media_utils import (
     IMAGE_COMPRESS_DEFAULT_MAX_SIZE,
-    normalize_model_image_max_size,
+    MODEL_IMAGE_MAX_BYTES,
+    resolve_model_image_limits,
 )
+from astrbot.core.utils.quoted_message.forward_extractor import has_forward_components
 from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
 
 if TYPE_CHECKING:
@@ -122,7 +125,9 @@ def append_system_reminders(
         system_content = (
             "<system_reminder>" + "\n".join(system_parts) + "</system_reminder>"
         )
-        req.extra_user_content_parts.append(TextPart(text=system_content))
+        req.extra_user_content_parts.append(
+            TextPart(text=system_content).mark_as_temp()
+        )
 
 
 async def _apply_file_extract(
@@ -219,6 +224,8 @@ class PreparedRequest:
     images: dict[str, dict] = field(default_factory=dict)
     captioned_refs: set[str] = field(default_factory=set)
     image_max_size: int = IMAGE_COMPRESS_DEFAULT_MAX_SIZE
+    image_max_bytes: int = MODEL_IMAGE_MAX_BYTES
+    default_retrieval_query: str = ""
 
 
 async def prepare_input_content(
@@ -256,10 +263,14 @@ async def prepare_input_content(
         return None
 
     cfg = config.provider_settings
-    options = cfg.get("image_compress_options", {})
-    max_size = normalize_model_image_max_size(
-        options.get("max_size") if isinstance(options, dict) else None
-    )
+    if collected_request and has_forward_components(event):
+        await media.append_forward_content(
+            event,
+            req,
+            media.get_quoted_message_settings(cfg),
+            max_fallback_images=config.max_quoted_fallback_images,
+        )
+    max_size, max_bytes = resolve_model_image_limits(cfg)
     prepared_images: dict[str, dict] = {}
     supports_image = providers.supports_modality(provider, "image")
     caption_provider_id = cfg.get("default_image_caption_provider_id") or ""
@@ -277,6 +288,7 @@ async def prepare_input_content(
         req,
         event,
         max_size=max_size,
+        max_bytes=max_bytes,
         prepared=prepared_images,
         quote_image_ref=quote_image_ref,
         quoted_refs=quoted_image_refs,
@@ -314,9 +326,10 @@ async def prepare_input_content(
             logger.error("Error occurred while applying file extract: %s", exc)
 
     has_reply = any(isinstance(comp, Reply) for comp in event.message_obj.message)
+    raw_user_prompt = req.prompt
 
     if not req.prompt and not req.image_urls and not req.audio_urls:
-        if has_reply or req.extra_user_content_parts:
+        if has_reply or req.extra_user_content_parts or has_forward_components(event):
             req.prompt = "<attachment>"
         else:
             return None
@@ -348,6 +361,14 @@ async def prepare_input_content(
     if event.get_extra("_default_event_prompt"):
         event.set_extra("_default_event_prompt", False)
         supplement_mention_display(event, req, prompt_has_text=prompt_has_text)
+    default_retrieval_query = ""
+    if req.retrieval_query is None:
+        default_retrieval_query = extract_retrieval_query(
+            raw_user_prompt,
+            req.extra_user_content_parts,
+        )
+        if default_retrieval_query:
+            req.retrieval_query = default_retrieval_query
     apply_prompt_prefix(req, cfg)
     if (
         req.conversation
@@ -368,7 +389,14 @@ async def prepare_input_content(
     if not req.session_id:
         req.session_id = event.unified_msg_origin
     append_system_reminders(event, req, cfg, config.timezone)
-    return PreparedRequest(req, prepared_images, captioned_refs, max_size)
+    return PreparedRequest(
+        req,
+        prepared_images,
+        captioned_refs,
+        max_size,
+        image_max_bytes=max_bytes,
+        default_retrieval_query=default_retrieval_query,
+    )
 
 
 def collect_plugin_capabilities(

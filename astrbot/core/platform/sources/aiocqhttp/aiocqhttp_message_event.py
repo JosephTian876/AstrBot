@@ -1,8 +1,11 @@
 import asyncio
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable
+from dataclasses import dataclass
+from typing import Any, Literal
 
 from aiocqhttp import CQHttp, Event
+from aiocqhttp.exceptions import ApiNotAvailable, Error
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
@@ -20,9 +23,24 @@ from astrbot.api.message_components import (
     Video,
 )
 from astrbot.api.platform import Group, MessageMember
+from astrbot.core.platform.astr_message_event import MessageDeliveryError
+
+
+@dataclass(slots=True)
+class OneBotSendAttempt:
+    """One action result, without recipient or message contents."""
+
+    state: Literal["pending", "returned", "unavailable", "unknown", "cancelled"] = (
+        "pending"
+    )
+    message_id: int | str | None = None
+    retcode: int | None = None
+    error_type: str | None = None
 
 
 class AiocqhttpMessageEvent(AstrMessageEvent):
+    supports_send_receipts = True
+
     def __init__(
         self,
         message_str,
@@ -33,6 +51,7 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
     ) -> None:
         super().__init__(message_str, message_obj, platform_meta, session_id)
         self.bot = bot
+        self.delivery_attempts: list[OneBotSendAttempt] = []
 
     @staticmethod
     async def _from_segment_to_dict(segment: BaseMessageComponent) -> dict:
@@ -121,7 +140,7 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
         is_group: bool,
         session_id: str | None,
         messages: list[dict],
-    ) -> None:
+    ) -> dict | None:
         # session_id 必须是纯数字字符串
         session_id_int = (
             int(session_id) if session_id and session_id.isdigit() else None
@@ -131,23 +150,21 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
             routing_params["self_id"] = event["self_id"]
 
         if is_group and isinstance(session_id_int, int):
-            await bot.send_group_msg(
+            return await bot.send_group_msg(
                 group_id=session_id_int,
                 message=messages,
                 **routing_params,
             )
         elif not is_group and isinstance(session_id_int, int):
-            await bot.send_private_msg(
+            return await bot.send_private_msg(
                 user_id=session_id_int,
                 message=messages,
                 **routing_params,
             )
         elif isinstance(event, Event):  # 最后兜底
-            await bot.send(event=event, message=messages)
+            return await bot.send(event=event, message=messages)
         else:
-            raise ValueError(
-                f"无法发送消息：缺少有效的数字 session_id({session_id}) 或 event({event})",
-            )
+            raise ValueError("Cannot send a message without a valid OneBot destination")
 
     @classmethod
     async def send_message(
@@ -157,7 +174,9 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
         event: Event | None = None,
         is_group: bool = False,
         session_id: str | None = None,
-    ) -> None:
+        *,
+        attempts: list[OneBotSendAttempt] | None = None,
+    ) -> dict[str, Any] | None:
         """发送消息至 QQ 协议端（aiocqhttp）。
 
         Args:
@@ -165,81 +184,123 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
             message_chain (MessageChain): 要发送的消息链
             event (Event | None, optional): aiocqhttp 事件对象.
             is_group (bool, optional): 是否为群消息.
-            session_id (str | None, optional): 会话 ID（群号或 QQ 号
+            session_id (str | None, optional): 会话 ID（群号或 QQ 号）
+            attempts: Per-call results for the owner of this send.
 
+        Returns:
+            The platform message ID when exactly one action returned one.
         """
+        if attempts is None:
+            attempts = []
+
+        async def dispatch(operation: Awaitable) -> None:
+            attempt = OneBotSendAttempt()
+            attempts.append(attempt)
+            try:
+                result = await operation
+            except asyncio.CancelledError:
+                attempt.state = "cancelled"
+                raise
+            except Exception as exc:
+                attempt.error_type = type(exc).__name__
+                attempt.state = (
+                    "unavailable" if isinstance(exc, ApiNotAvailable) else "unknown"
+                )
+                details = getattr(exc, "result", None)
+                if isinstance(details, dict) and type(details.get("retcode")) is int:
+                    attempt.retcode = details["retcode"]
+                raise
+            attempt.state = "returned"
+            if isinstance(result, dict):
+                mid = result.get("message_id")
+                if type(mid) in (int, str) and str(mid).strip():
+                    attempt.message_id = mid
+
         # 转发消息、文件消息不能和普通消息混在一起发送
         send_one_by_one = any(
             isinstance(seg, Node | Nodes | File) for seg in message_chain.chain
         )
-        if not send_one_by_one:
-            ret = await cls._parse_onebot_json(message_chain)
-            if not ret:
-                return
-            await cls._dispatch_send(bot, event, is_group, session_id, ret)
-            return
-        for seg in message_chain.chain:
-            if isinstance(seg, Node | Nodes):
-                # 合并转发消息
-                if isinstance(seg, Node):
-                    nodes = Nodes([seg])
-                    seg = nodes
-
-                payload = await seg.to_dict()
-
-                if is_group:
-                    payload["group_id"] = session_id
-                    if isinstance(event, Event) and event.get("self_id"):
-                        payload["self_id"] = event["self_id"]
-                    await bot.call_action("send_group_forward_msg", **payload)
-                else:
-                    payload["user_id"] = session_id
-                    if isinstance(event, Event) and event.get("self_id"):
-                        payload["self_id"] = event["self_id"]
-                    await bot.call_action("send_private_forward_msg", **payload)
-            elif isinstance(seg, File):
-                d = await cls._from_segment_to_dict(seg)
-                await cls._dispatch_send(bot, event, is_group, session_id, [d])
-            else:
-                messages = await cls._parse_onebot_json(MessageChain([seg]))
-                if not messages:
-                    continue
-                await cls._dispatch_send(bot, event, is_group, session_id, messages)
+        batches = (
+            (MessageChain([part]) for part in message_chain.chain)
+            if send_one_by_one
+            else (message_chain,)
+        )
+        for batch in batches:
+            if not batch.chain:
+                continue
+            first = batch.chain[0]
+            if isinstance(first, Node | Nodes):
+                nodes = Nodes([first]) if isinstance(first, Node) else first
+                payload = await nodes.to_dict()
+                payload["group_id" if is_group else "user_id"] = session_id
+                if isinstance(event, Event) and event.get("self_id"):
+                    payload["self_id"] = event["self_id"]
+                action = (
+                    "send_group_forward_msg" if is_group else "send_private_forward_msg"
+                )
+                await dispatch(bot.call_action(action, **payload))
+                continue
+            messages = await cls._parse_onebot_json(batch)
+            if not messages:
+                continue
+            await dispatch(
+                cls._dispatch_send(bot, event, is_group, session_id, messages)
+            )
+            if send_one_by_one and not isinstance(first, File):
                 await asyncio.sleep(0.5)
+        if len(attempts) == 1 and attempts[0].message_id is not None:
+            return {"message_id": attempts[0].message_id}
+        return None
 
-    async def send(self, message: MessageChain) -> None:
-        """发送消息"""
+    async def send(self, message: MessageChain) -> dict[str, Any] | None:
+        """Send one reply and retain one outcome per OneBot action."""
         event = getattr(self.message_obj, "raw_message", None)
 
         is_group = bool(self.get_group_id())
         session_id = self.get_group_id() if is_group else self.get_sender_id()
 
-        await self.send_message(
-            bot=self.bot,
-            message_chain=message,
-            event=event,  # 不强制要求一定是 Event
-            is_group=is_group,
-            session_id=session_id,
-        )
-        await super().send(message)
+        attempts: list[OneBotSendAttempt] = []
+        try:
+            receipt = await self.send_message(
+                bot=self.bot,
+                message_chain=message,
+                event=event,
+                is_group=is_group,
+                session_id=session_id,
+                attempts=attempts,
+            )
+        finally:
+            if attempts:
+                self.response_handled = True
+                self.delivery_attempts.extend(attempts)
+        if attempts:
+            await super().send(message)
+        return receipt
 
     async def send_streaming(
         self,
         generator: AsyncGenerator,
         use_fallback: bool = False,
     ):
+        async def emit(chain: MessageChain) -> None:
+            try:
+                await self.send(chain)
+            except (Error, ConnectionError, TimeoutError) as exc:
+                raise MessageDeliveryError from exc
+
         if not use_fallback:
             buffer = None
             async for chain in generator:
+                if chain.type in {"break", "agent_stats"} and not chain.chain:
+                    continue
                 if not buffer:
                     buffer = chain
                 else:
                     buffer.chain.extend(chain.chain)
-            if not buffer:
+            if not buffer or not buffer.chain:
                 return None
             buffer.squash_plain()
-            await self.send(buffer)
-            return await super().send_streaming(generator, use_fallback)
+            return await emit(buffer)
 
         text_parts: list[str] = []
         leading_punctuation: list[str] = []
@@ -257,7 +318,7 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                                 text_parts.append(text[start : match.start()])
                             if text_parts:
                                 sentence = ("".join(text_parts) + match.group()).strip()
-                                await self.send(MessageChain([Plain(sentence)]))
+                                await emit(MessageChain([Plain(sentence)]))
                                 await asyncio.sleep(1.5)  # Rate limit.
                                 text_parts.clear()
                                 leading_punctuation.clear()
@@ -268,13 +329,12 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                         if start < len(text):
                             text_parts.append(text[start:])
                     else:
-                        await self.send(MessageChain(chain=[comp]))
+                        await emit(MessageChain(chain=[comp]))
                         await asyncio.sleep(1.5)  # 限速
 
         buffer = "".join(leading_punctuation + text_parts).strip()
         if buffer:
-            await self.send(MessageChain([Plain(buffer)]))
-        return await super().send_streaming(generator, use_fallback)
+            await emit(MessageChain([Plain(buffer)]))
 
     async def get_group(self, group_id=None, **kwargs):
         """Get OneBot group details while preserving inbound data on failures.

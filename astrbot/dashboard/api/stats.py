@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Query, Request
 
+from astrbot.core import DEMO_MODE
+from astrbot.core.desktop_runtime import (
+    is_desktop_managed_backend,
+    is_loopback_client_host,
+)
 from astrbot.dashboard.async_utils import run_maybe_async
 from astrbot.dashboard.responses import ApiError, ok
 from astrbot.dashboard.schemas import (
@@ -52,6 +59,16 @@ def _parse_int(value: object, default: int, name: str) -> int:
         raise ApiError(f"{name} must be an integer") from exc
 
 
+def _extract_request_locale(request: Request) -> str | None:
+    raw_locale = request.headers.get("Accept-Language", "").strip()
+    if not raw_locale:
+        return None
+    locale = raw_locale.split(",", 1)[0].split(";", 1)[0].strip()
+    if not locale or len(locale) > 32:
+        return None
+    return locale
+
+
 @router.get("/stats")
 async def get_stats(
     offset_sec: int = Query(default=86400),
@@ -64,11 +81,14 @@ async def get_stats(
 
 @router.get("/stats/provider-tokens")
 async def get_provider_token_stats(
+    request: Request,
     days: int = Query(default=1),
+    locale: str | None = Query(default=None),
     _auth: AuthContext = Depends(require_system_scope),
     service: StatService = Depends(get_service),
 ):
-    return await _run(service.get_provider_token_stats(days))
+    resolved_locale = (locale or "").strip() or _extract_request_locale(request)
+    return await _run(service.get_provider_token_stats(days, locale=resolved_locale))
 
 
 @router.get("/stats/version")
@@ -199,11 +219,19 @@ async def get_dashboard_stats(
 
 @legacy_router.get("/provider-tokens")
 async def get_dashboard_provider_token_stats(
+    request: Request,
     days: int | None = Query(default=1),
+    locale: str | None = Query(default=None),
     _username: str = Depends(require_dashboard_user),
     service: StatService = Depends(get_service),
 ):
-    return await _run(service.get_provider_token_stats(_parse_int(days, 1, "days")))
+    resolved_locale = (locale or "").strip() or _extract_request_locale(request)
+    return await _run(
+        service.get_provider_token_stats(
+            _parse_int(days, 1, "days"),
+            locale=resolved_locale,
+        )
+    )
 
 
 @legacy_router.get("/version")
@@ -231,6 +259,36 @@ async def get_dashboard_start_time(
     service: StatService = Depends(get_service),
 ):
     return await _run(service.get_start_time)
+
+
+@legacy_router.post("/stop-desktop-backend")
+async def stop_desktop_backend(
+    request: Request,
+    _username: str = Depends(require_dashboard_user),
+    service: StatService = Depends(get_service),
+):
+    """Accept a local desktop stop and return before the server drains."""
+    if (
+        DEMO_MODE
+        or not is_desktop_managed_backend()
+        or request.client is None
+        or not is_loopback_client_host(request.client.host)
+    ):
+        raise ApiError("Local desktop mode required.", status_code=403)
+    lifecycle = service.core_lifecycle
+    if lifecycle.shutdown_requested:
+        return ok({"state": "stopping"})
+    host = lifecycle.host_task
+    if host is None or host.done() or host.cancelling():
+        raise ApiError("Backend is not running.", status_code=409)
+    if not request.app.state.services.backups.prepare_shutdown():
+        raise ApiError("Backup in progress.", status_code=409)
+    lifecycle.shutdown_requested = True
+
+    # Schedule independently of response delivery: a disconnect must not
+    # strand the backup service in its closing state.
+    asyncio.get_running_loop().call_soon(host.cancel)
+    return ok({"state": "stopping"})
 
 
 @legacy_router.post("/restart-core")

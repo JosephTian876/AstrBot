@@ -209,6 +209,7 @@ DEFAULT_CONFIG = {
         "image_compress_options": {
             "max_size": 1280,
         },
+        "model_image_max_bytes_kb": 2048,
     },
     "agent": {
         "runtime": "astrbot",
@@ -303,6 +304,7 @@ DEFAULT_CONFIG = {
     "log_file_path": "logs/astrbot.log",
     "log_file_max_mb": 20,
     "temp_dir_max_size": 1024,
+    "backup_dir": "",
     "trace_enable": False,
     "trace_db_path": "logs/traces.db",
     "trace_db_max_mb": 80,
@@ -319,7 +321,10 @@ DEFAULT_CONFIG = {
     "kb_fusion_top_k": 20,  # 知识库检索融合阶段返回结果数量
     "kb_dense_weight": 0.9,  # 知识库检索稠密权重, 稀疏权重为 1 - 该值
     "kb_final_top_k": 5,  # 知识库检索最终返回结果数量
+    "kb_min_score": 0.0,  # Minimum relevance score threshold for automatic KB injection
     "kb_agentic_mode": False,
+    "kb_retrieval_mode": "",  # "", "auto", "agentic", or "hybrid"; empty follows kb_agentic_mode
+    "kb_auto_timeout_seconds": 3.0,  # Automatic KB retrieval timeout in seconds (1.0 - 30.0)
     "disable_builtin_commands": False,
     "disable_metrics": False,
 }
@@ -1246,7 +1251,7 @@ CONFIG_METADATA_2 = {
                     },
                     "id_whitelist_log": {
                         "type": "bool",
-                        "hint": "启用后，当一条消息没通过白名单时，会输出 INFO 级别的日志。",
+                        "hint": "启用后，同一会话首次未通过白名单校验时输出 INFO 日志，限流窗口内的重复拦截降级为 DEBUG 日志。",
                     },
                     "wl_ignore_admin_on_group": {
                         "type": "bool",
@@ -1330,6 +1335,8 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "enable_prompt_cache_key": "auto",
+                        "prompt_cache_retention": "",
                     },
                     "OpenAI Responses": {
                         "id": "openai-responses",
@@ -1342,6 +1349,8 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "enable_prompt_cache_key": "auto",
+                        "prompt_cache_retention": "",
                     },
                     "Google Gemini": {
                         "id": "google_gemini",
@@ -1363,6 +1372,13 @@ CONFIG_METADATA_2 = {
                             "dangerous_content": "BLOCK_MEDIUM_AND_ABOVE",
                         },
                         "gm_thinking_config": {},
+                        "gm_include_thoughts": "off",
+                        "gm_explicit_cache_enabled": "off",
+                        "gm_explicit_cache_ttl": 1800,
+                        "gm_explicit_cache_history_enabled": False,
+                        "gm_explicit_cache_history_step_tokens": 32768,
+                        "gm_native_tool_images": "auto",
+                        "gm_media_resolution": "",
                         "proxy": "",
                     },
                     "Anthropic": {
@@ -1376,6 +1392,7 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "anthropic_cache_ttl": "5m",
                         "anth_thinking_config": {"type": "", "budget": 0, "effort": ""},
                     },
                     "Kimi Coding Plan": {
@@ -1389,6 +1406,7 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "anthropic_cache_ttl": "5m",
                         "anth_thinking_config": {"type": "", "budget": 0, "effort": ""},
                     },
                     "OpenCode Go": {
@@ -1438,6 +1456,7 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "anthropic_cache_ttl": "5m",
                         "anth_thinking_config": {"type": "", "budget": 0, "effort": ""},
                     },
                     "Xiaomi": {
@@ -1463,6 +1482,7 @@ CONFIG_METADATA_2 = {
                         "timeout": 120,
                         "proxy": "",
                         "custom_headers": {},
+                        "anthropic_cache_ttl": "5m",
                         "anth_thinking_config": {"type": "", "budget": 0, "effort": ""},
                     },
                     "xAI": {
@@ -2810,6 +2830,143 @@ CONFIG_METADATA_2 = {
                             "level": {"invisible": True},
                         },
                     },
+                    "gm_include_thoughts": {
+                        "description": "返回思考过程文本",
+                        "type": "string",
+                        "options": ["off", "auto", "on"],
+                        "labels": [
+                            "关闭（默认）",
+                            "自动（开启显示思考内容时启用）",
+                            "开启",
+                        ],
+                        "hint": "控制是否在 Gemini 思考请求中附带 includeThoughts。默认关闭以保持上游行为；设为自动时，仅在开启「显示思考内容」后请求思考摘要文本。",
+                    },
+                    "gm_explicit_cache_enabled": {
+                        "description": "启用 Gemini 显式上下文缓存",
+                        "type": "string",
+                        "options": ["off", "auto", "on"],
+                        "labels": [
+                            "关闭（仅隐式缓存）",
+                            "自动（推荐：不支持时自动负缓存降级零报错）",
+                            "开启",
+                        ],
+                        "hint": "对超过 4096 Token 的稳定系统提示词、工具定义（及可选历史检查点）创建 Gemini 显式上下文缓存（CachedContent），就像给长书夹上固定书签，显著降低长对话与间隔聊天的重复计费。设为「自动（auto）」时，若中转站不支持 /cachedContents 接口会自动负缓存降级 30 分钟并改走内联发送，零报错不影响聊天。默认关闭。",
+                        "search_aliases": [
+                            "Gemini显式缓存",
+                            "显式缓存",
+                            "CachedContent",
+                            "gm_explicit_cache_enabled",
+                        ],
+                    },
+                    "gm_explicit_cache_ttl": {
+                        "description": "Gemini 显式缓存有效期（秒）",
+                        "type": "int",
+                        "integer": True,
+                        "hint": "显式上下文缓存的存活时间（秒），默认 1800（30 分钟），最低 60 秒。",
+                        "search_aliases": [
+                            "Gemini缓存时长",
+                            "显式缓存有效期",
+                            "gm_explicit_cache_ttl",
+                        ],
+                    },
+                    "gm_explicit_cache_history_enabled": {
+                        "description": "将稳定历史检查点纳入 Gemini 显式缓存",
+                        "type": "bool",
+                        "hint": "开启后，在启用 Gemini 显式缓存（auto / on）时，除系统提示词与工具外，还会把已经稳定的较早聊天历史按步进阈值一并打包进显式缓存检查点，每次仅发送检查点之后的新消息，让长对话隔 5–30 分钟继续聊仍能锁定显式缓存折扣；若中转不支持会自动回退完整内联发送，零丢失零报错。",
+                        "search_aliases": [
+                            "Gemini历史缓存",
+                            "历史检查点",
+                            "历史前缀缓存",
+                            "gm_explicit_cache_history_enabled",
+                        ],
+                    },
+                    "gm_explicit_cache_history_step_tokens": {
+                        "description": "Gemini 历史缓存检查点步进阈值（Token）",
+                        "type": "int",
+                        "integer": True,
+                        "hint": "开启「将稳定历史检查点纳入 Gemini 显式缓存」后，每累积满多少估算 Token 的稳定历史才向前推进并刷新一次检查点。默认 32768（最低 4096）；步进越大刷新越少、缓存命中越稳定。",
+                        "search_aliases": [
+                            "历史缓存步进",
+                            "检查点阈值",
+                            "缓存步进Token",
+                            "gm_explicit_cache_history_step_tokens",
+                        ],
+                    },
+                    "gm_native_tool_images": {
+                        "description": "工具返回图片承载方式",
+                        "type": "string",
+                        "options": ["auto", "on", "off"],
+                        "labels": [
+                            "自动（官方端点原生嵌入，中转走通用图片块）",
+                            "始终原生嵌入（FunctionResponse.parts）",
+                            "始终通用图片块（UserContent，中转最兼容）",
+                        ],
+                        "hint": "控制 Gemini 3 及以上模型如何传递工具返回的图片。设为 auto 时，仅在未设置自定义 API Base 或指向官方 Google 域名（googleapis.com）时使用 FunctionResponse.parts；使用第三方中转代理时自动改用全版本通用的 UserContent 图片块，避免中转静默丢弃工具返回的图片像素。",
+                    },
+                    "gm_media_resolution": {
+                        "description": "媒体视觉解析精度",
+                        "type": "string",
+                        "options": ["", "low", "medium", "high"],
+                        "labels": [
+                            "默认（遵循模型默认）",
+                            "低（low，省 Token）",
+                            "中（medium）",
+                            "高（high，清晰文字/截图推荐）",
+                        ],
+                        "hint": "可选的 Gemini media_resolution 参数。留空时完全遵循模型默认设置；需要看清密集文字或高细节截图时可设为 high（会增加图片 Token 消耗）。",
+                    },
+                    "enable_prompt_cache_key": {
+                        "description": "启用提示词缓存路由键",
+                        "type": "string",
+                        "options": ["auto", "on", "off"],
+                        "labels": [
+                            "自动（仅官方 OpenAI 端点）",
+                            "开启（推荐多节点中转站）",
+                            "关闭",
+                        ],
+                        "hint": "为 OpenAI Chat / Responses 端点附带按会话哈希生成的稳定 prompt_cache_key，帮助多节点中转站把同一场聊天持续路由到同一台缓存服务器（粘性路由），避免换节点导致缓存归零。设为 auto 时仅对官方 OpenAI 端点发送；设为 on 后若遇到不兼容该字段的旧中转，会自动移除并降级 30 分钟，零报错不影响聊天。",
+                        "search_aliases": [
+                            "提示词缓存键",
+                            "缓存路由键",
+                            "粘性路由",
+                            "prompt_cache_key",
+                            "中转缓存",
+                        ],
+                    },
+                    "prompt_cache_retention": {
+                        "description": "提示词缓存保留时长",
+                        "type": "string",
+                        "options": ["", "in_memory", "24h"],
+                        "labels": [
+                            "默认（遵循服务端默认）",
+                            "内存缓存（in_memory，短间隔）",
+                            "延长 24 小时（24h，间隔聊天推荐）",
+                        ],
+                        "hint": "控制 OpenAI Chat / Responses 请求中附带的 prompt_cache_retention。选择 24h 可让支持延长缓存的端点把前缀缓存保活最长 24 小时，特别适合日常隔十几分钟甚至几小时聊一句的场景；若遇到不兼容该字段的中转或模型，会自动安全降级 30 分钟且零报错。",
+                        "search_aliases": [
+                            "缓存保留时长",
+                            "24小时缓存",
+                            "prompt_cache_retention",
+                            "延长缓存",
+                        ],
+                    },
+                    "anthropic_cache_ttl": {
+                        "description": "Anthropic 提示词缓存有效期",
+                        "type": "string",
+                        "options": ["5m", "1h"],
+                        "labels": [
+                            "5 分钟（默认，高频连续对话）",
+                            "1 小时（1h，日常间隔聊天推荐）",
+                        ],
+                        "hint": "控制 Claude / Anthropic 协议显式缓存断点的保活时间。日常聊天常间隔 10–45 分钟，默认 5 分钟很容易过热失效，改为 1h 可让工具、永久人设（Zone A）、当日半静态背景（Zone B）与历史断点持续保鲜（跨天刷新 Zone B 仍保住 Zone A 缓存）；若中转不支持 1h TTL，会自动安全降级为默认 5 分钟缓存，零报错。",
+                        "search_aliases": [
+                            "Anthropic缓存",
+                            "Claude缓存",
+                            "1小时缓存",
+                            "anthropic_cache_ttl",
+                            "缓存有效期",
+                        ],
+                    },
                     "anth_thinking_config": {
                         "description": "思考配置",
                         "type": "object",
@@ -3131,6 +3288,18 @@ CONFIG_METADATA_2 = {
                         "type": "int",
                         "hint": "最大允许的上下文 Token 数。需要小于或等于模型最长上下文。",
                     },
+                    "streaming_mode": {
+                        "description": "流式输出策略",
+                        "type": "string",
+                        "options": ["inherit", "force_on", "force_off", "auto"],
+                        "labels": [
+                            "继承全局设置（默认）",
+                            "强制流式",
+                            "强制非流式",
+                            "自动（后台非流式 + 空流自动降级）",
+                        ],
+                        "hint": "按模型提供商粒度覆盖全局流式输出开关。默认继承全局设置；设为自动时，前台聊天保持流式，后台插件任务走非流式，且遇到空 SSE 流时单次自动回退非流式并在连续故障时短暂冷却。",
+                    },
                     "dify_api_key": {
                         "description": "API Key",
                         "type": "string",
@@ -3450,6 +3619,7 @@ CONFIG_METADATA_2 = {
             "log_file_path": {"type": "string", "condition": {"log_file_enable": True}},
             "log_file_max_mb": {"type": "int", "condition": {"log_file_enable": True}},
             "temp_dir_max_size": {"type": "int"},
+            "backup_dir": {"type": "string"},
             "trace_enable": {"type": "bool"},
             "trace_db_path": {"type": "string"},
             "trace_db_max_mb": {"type": "int"},
@@ -3477,7 +3647,10 @@ CONFIG_METADATA_2 = {
             "kb_fusion_top_k": {"type": "int", "default": 20},
             "kb_dense_weight": {"type": "float", "default": 0.9},
             "kb_final_top_k": {"type": "int", "default": 5},
+            "kb_min_score": {"type": "float", "default": 0.0},
             "kb_agentic_mode": {"type": "bool"},
+            "kb_retrieval_mode": {"type": "string", "default": ""},
+            "kb_auto_timeout_seconds": {"type": "float", "default": 3.0},
         },
     },
 }
@@ -3868,10 +4041,41 @@ CONFIG_METADATA_3 = {
                         "type": "int",
                         "hint": "从知识库中检索到的结果数量，越大可能获得越多相关信息，但也可能引入噪音。建议根据实际需求调整",
                     },
+                    "kb_min_score": {
+                        "description": "最小相关度阈值",
+                        "type": "float",
+                        "hint": "自动注入知识库时的最小相关度分数阈值，低于该分数的结果将被过滤。默认 0.0 表示不过滤。",
+                    },
                     "kb_agentic_mode": {
                         "description": "Agentic 知识库检索",
                         "type": "bool",
                         "hint": "启用后，知识库检索将作为 LLM Tool，由模型自主决定何时调用知识库进行查询。需要模型支持函数调用能力。",
+                    },
+                    "kb_retrieval_mode": {
+                        "description": "知识库检索模式",
+                        "type": "string",
+                        "options": ["", "auto", "agentic", "hybrid"],
+                        "labels": [
+                            "跟随 Agentic 开关（默认）",
+                            "自动注入 (auto)",
+                            "仅工具主动检索 (agentic)",
+                            "混合模式 (hybrid)",
+                        ],
+                        "hint": "留空时完全兼容原有 Agentic 开关；hybrid 模式在命中高相关度结果时自动注入，同时保留 astr_kb_search 工具供模型主动深挖。",
+                    },
+                    "kb_auto_timeout_seconds": {
+                        "description": "知识库自动检索限时（秒）",
+                        "type": "float",
+                        "default": 3.0,
+                        "min": 1.0,
+                        "max": 30.0,
+                        "hint": "每轮聊天自动查知识库（auto / hybrid 模式）最多等多久，默认 3.0 秒（范围 1.0–30.0 秒）。若远端向量或重排服务常触发 3秒截断、重排超时或知识库超时（kb deadline）导致结果残缺，可适当调大（如 7.0 秒）；模型主动调用 astr_kb_search 工具不受此限时影响。",
+                        "search_aliases": [
+                            "知识库超时",
+                            "3秒截断",
+                            "重排超时",
+                            "kb deadline",
+                        ],
                     },
                 },
                 "condition": {
@@ -4421,9 +4625,17 @@ CONFIG_METADATA_3 = {
                     "provider_settings.unsupported_streaming_strategy": {
                         "description": "不支持流式回复的平台",
                         "type": "string",
-                        "options": ["realtime_segmenting", "turn_off"],
-                        "hint": "选择在不支持流式回复的平台上的处理方式。实时分段回复会在系统接收流式响应检测到诸如标点符号等分段点时，立即发送当前已接收的内容",
-                        "labels": ["实时分段回复", "关闭流式回复"],
+                        "options": [
+                            "realtime_segmenting",
+                            "buffer_on_adapter",
+                            "turn_off",
+                        ],
+                        "hint": "选择在不支持原生流式回复平台上的处理方式：实时分段回复会在检测到标点符号等分段点时立即切分发送；适配器整轮缓冲会保持核心流式输出供支持增量流式的插件接管，其余不支持原生流式的适配器则整轮缓冲后完整发送；关闭流式回复会在非流式平台上完全降级为普通整轮回复。",
+                        "labels": [
+                            "实时分段回复",
+                            "适配器整轮缓冲（保留插件增量流式）",
+                            "关闭流式回复",
+                        ],
                         "condition": {
                             "provider_settings.streaming_response": True,
                         },
@@ -4497,9 +4709,13 @@ CONFIG_METADATA_3 = {
                     "agent.config.misc.tool_schema_mode": {
                         "description": "工具调用模式",
                         "type": "string",
-                        "options": ["skills_like", "full"],
-                        "labels": ["Skills-like（两阶段）", "Full（完整参数）"],
-                        "hint": "skills-like 先下发工具名称与描述，再下发参数；full 一次性下发完整参数。",
+                        "options": ["skills_like", "full", "deferred_tool_search"],
+                        "labels": [
+                            "Skills-like（两阶段）",
+                            "Full（完整参数）",
+                            "Deferred Tool Search（缓存友好按需检索）",
+                        ],
+                        "hint": "full 一次性下发完整参数（默认）；skills-like 先下发工具名称与描述，再二次请求参数；deferred_tool_search 缓存友好按需检索：固定核心工具 + 查目录/按名调用，大幅降低工具 Token 且不破坏 Prompt Cache。",
                         "condition": {
                             "agent.runtime": "astrbot",
                         },
@@ -4512,8 +4728,14 @@ CONFIG_METADATA_3 = {
                     "provider_settings.image_compress_options.max_size": {
                         "description": "输入图片最大边长",
                         "type": "int",
-                        "hint": "发送给模型的图片最长边（像素），系统会在必要时进一步压缩。",
+                        "hint": "发送给模型的图片最长边（像素），极端长宽比长截图自动保护短边，必要时按体积上限进一步压缩。",
                         "slider": {"min": 256, "max": 4096, "step": 64},
+                    },
+                    "provider_settings.model_image_max_bytes_kb": {
+                        "description": "发送给模型的单张图片体积上限 (KB)",
+                        "type": "int",
+                        "integer": True,
+                        "hint": "发送给模型的单张图片体积上限（单位 KB），默认 2048（2 MiB）；填 0 表示不限制字节大小（仍保留边长限制与动图拼图规则）。原始附件始终无损保留。",
                     },
                     "provider_settings.prompt_prefix": {
                         "description": "用户提示词",
@@ -4824,7 +5046,7 @@ CONFIG_METADATA_3 = {
                     "platform_settings.id_whitelist_log": {
                         "description": "输出拦截日志",
                         "type": "bool",
-                        "hint": "输出未通过白名单校验的消息的日志。",
+                        "hint": "同一会话首次未通过白名单校验时输出 INFO 日志，限流窗口内的重复拦截降级为 DEBUG 日志。",
                     },
                     "platform_settings.wl_ignore_admin_on_group": {
                         "description": "管理员群组消息无视 ID 白名单",
@@ -5183,6 +5405,11 @@ CONFIG_METADATA_3_SYSTEM = {
                         "description": "临时目录大小上限 (MB)",
                         "type": "int",
                         "hint": "用于限制 data/temp 目录总大小，单位为 MB。系统每 10 分钟检查一次，超限时按文件修改时间从旧到新删除，释放约 30% 当前体积。",
+                    },
+                    "backup_dir": {
+                        "description": "备份导出目录",
+                        "type": "string",
+                        "hint": "自定义备份文件的存储与导出目录。留空使用默认目录（data/backups）；相对路径以 data 目录为基准，支持绝对路径。",
                     },
                     "trace_enable": {
                         "description": "启用追踪记录",

@@ -9,6 +9,7 @@ from astrbot.core.agent.runtime import (
     AgentTurn,
 )
 from astrbot.core.agent.tool import ToolSet
+from astrbot.core.knowledge_base.evidence import KnowledgeEvidence
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.skills.skill_manager import SkillInfo
 from astrbot.core.star.context import Context
@@ -38,9 +39,11 @@ class AstrAgentContext:
     """Whether runtime-managed tools may deliver messages to platforms."""
     _output_turn: AgentTurn | None = None
     """Turn collecting prepared tool output, retained across native handoffs."""
+    knowledge_evidence: KnowledgeEvidence = Field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         """Resolve legacy SDK callers through the same authorization boundary."""
+        self.knowledge_evidence = KnowledgeEvidence(self.event, self.context)
         if self.permissions is None:
             self.permissions = AgentPermissions.from_event(self.event)
 

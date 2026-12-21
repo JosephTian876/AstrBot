@@ -514,12 +514,9 @@ class KBHelper:
                     details={"file_name": file_name, "doc_id": doc_id},
                 ) from exc
             return doc
-        except Exception as e:
-            if isinstance(e, KnowledgeBaseUploadError):
-                logger.warning(f"上传文档失败: {e}", extra={"details": e.details})
-            else:
-                logger.error(f"上传文档失败: {e}", exc_info=True)
-
+        except (Exception, asyncio.CancelledError) as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.warning("Knowledge upload failed (%s)", type(exc).__name__)
             if not metadata_committed:
                 await self._cleanup_failed_upload(
                     doc_id=doc_id, media_paths=media_paths
@@ -538,10 +535,7 @@ class KBHelper:
         metadata) cannot share a single transaction. On failure before the KB
         document row is committed, remove any partial state keyed by ``doc_id``.
 
-        Cleanup order intentionally differs from user-facing document deletion:
-        chunk/vector data is removed first, then residual KB metadata rows.
-        This avoids the "metadata gone, orphans remain" window that
-        ``delete_document_by_id`` can leave when vector deletion fails.
+        Remove chunks and vectors before residual knowledge base metadata.
 
         Args:
             doc_id: Pre-generated document id used for this upload attempt.
@@ -559,8 +553,8 @@ class KBHelper:
                 )
             except Exception as ve:
                 logger.warning(
-                    f"Failed to roll back chunks/vectors for failed upload "
-                    f"(doc_id={doc_id}): {ve}",
+                    "Knowledge chunk rollback failed (%s)",
+                    type(ve).__name__,
                 )
 
         # 2) residual KBDocument / KBMedia rows only (normally none yet)
@@ -574,8 +568,7 @@ class KBHelper:
                 )
         except Exception as exc:
             logger.warning(
-                f"Failed to roll back document metadata for failed upload "
-                f"(doc_id={doc_id}): {exc}",
+                "Knowledge metadata rollback failed (%s)", type(exc).__name__
             )
 
         # 3) media files on disk
@@ -584,7 +577,7 @@ class KBHelper:
                 if media_path.exists():
                     media_path.unlink()
             except Exception as me:
-                logger.warning(f"Failed to clean up media file {media_path}: {me}")
+                logger.warning("Knowledge media cleanup failed (%s)", type(me).__name__)
 
         # 4) empty media directory for this doc
         try:
@@ -593,8 +586,8 @@ class KBHelper:
                 media_dir.rmdir()
         except Exception as de:
             logger.warning(
-                f"Failed to remove media directory after failed upload "
-                f"(doc_id={doc_id}): {de}",
+                "Knowledge media directory cleanup failed (%s)",
+                type(de).__name__,
             )
 
     async def list_documents(
@@ -635,10 +628,12 @@ class KBHelper:
     async def get_document(self, doc_id: str) -> KBDocument | None:
         """获取单个文档"""
         doc = await self.kb_db.get_document_by_id(doc_id)
-        return doc
+        return doc if doc and doc.kb_id == self.kb.kb_id else None
 
     async def delete_document(self, doc_id: str) -> None:
         """删除单个文档及其相关数据"""
+        if not await self.get_document(doc_id):
+            raise ValueError("Document not found in the selected knowledge base")
         await self.kb_db.delete_document_by_id(
             doc_id=doc_id,
             vec_db=self.vec_db,  # type: ignore
@@ -652,6 +647,14 @@ class KBHelper:
     async def delete_chunk(self, chunk_id: str, doc_id: str) -> None:
         """删除单个文本块及其相关数据"""
         vec_db: FaissVecDB = self.vec_db  # type: ignore
+        chunk = await vec_db.document_storage.get_document_by_doc_id(chunk_id)
+        metadata = json.loads(chunk["metadata"]) if chunk else {}
+        if (
+            metadata.get("kb_id") != self.kb.kb_id
+            or metadata.get("kb_doc_id") != doc_id
+            or not await self.get_document(doc_id)
+        ):
+            raise ValueError("Chunk not found in the selected document")
         await vec_db.delete(chunk_id)
         await self.kb_db.update_kb_stats(
             kb_id=self.kb.kb_id,
@@ -688,7 +691,7 @@ class KBHelper:
         """获取文档的所有块及其元数据"""
         vec_db: FaissVecDB = self.vec_db  # type: ignore
         chunks = await vec_db.document_storage.get_documents(
-            metadata_filters={"kb_doc_id": doc_id},
+            metadata_filters={"kb_id": self.kb.kb_id, "kb_doc_id": doc_id},
             offset=offset,
             limit=limit,
         )
@@ -710,7 +713,9 @@ class KBHelper:
     async def get_chunk_count_by_doc_id(self, doc_id: str) -> int:
         """获取文档的块数量"""
         vec_db: FaissVecDB = self.vec_db  # type: ignore
-        count = await vec_db.count_documents(metadata_filter={"kb_doc_id": doc_id})
+        count = await vec_db.count_documents(
+            metadata_filter={"kb_id": self.kb.kb_id, "kb_doc_id": doc_id}
+        )
         return count
 
     async def _save_media(

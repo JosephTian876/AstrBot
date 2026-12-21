@@ -32,6 +32,7 @@ from astrbot.dashboard.services.chat_service import MAX_UPLOAD_FILE_SIZE_BYTES
 from astrbot.dashboard.services.config_service import MAX_FILE_BYTES
 
 from .api.app import create_dashboard_asgi_app
+from .http_diagnostics import DashboardHTTPDiagnostics
 from .plugin_page_auth import PluginPageAuth
 from .services.auth_service import DASHBOARD_JWT_COOKIE_NAME
 
@@ -742,7 +743,9 @@ class AstrBotDashboard:
             config.access_log_format = "%(h)s %(m)s %(s)s %(b)s %(D)s"
 
         return serve(
-            cast(Any, self.asgi_app), config, shutdown_trigger=self.shutdown_trigger
+            cast(Any, DashboardHTTPDiagnostics(self.asgi_app)),
+            config,
+            shutdown_trigger=self.shutdown_trigger,
         )
 
     async def shutdown_trigger(self) -> None:

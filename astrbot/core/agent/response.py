@@ -53,7 +53,11 @@ class AgentStats:
 
     def to_dict(self) -> dict:
         return {
-            "token_usage": self.token_usage.__dict__.copy(),
+            "token_usage": {
+                "input_other": self.token_usage.input_other,
+                "input_cached": self.token_usage.input_cached,
+                "output": self.token_usage.output,
+            },
             "current_context_tokens": self.current_context_tokens,
             "start_time": self.start_time,
             "end_time": self.end_time,

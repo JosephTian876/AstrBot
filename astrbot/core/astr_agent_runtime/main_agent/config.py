@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field
 
 from astrbot.core import logger
+from astrbot.core.astr_agent_runtime.tools.knowledge_base_tools import (
+    _AUTOMATIC_SEARCH_SECONDS,
+    normalize_kb_auto_timeout_seconds,
+)
 from astrbot.core.astr_agent_runtime.tools.web_search_tools import (
     normalize_legacy_web_search_config,
 )
 from astrbot.core.config.agent_runner import resolve_context_compression_config
+from astrbot.core.knowledge_base.query import relevance_score
 from astrbot.core.utils.config_number import coerce_int_config
 
 
@@ -23,7 +29,7 @@ class MainAgentBuildConfig:
     a timeout error as a tool result will be returned.
     """
     tool_schema_mode: str = "full"
-    """The tool schema mode, can be 'full' or 'skills-like'."""
+    """The tool schema mode: 'full', 'skills_like', or 'deferred_tool_search'."""
     max_steps: int = 128
     """Maximum native model/tool steps before forcing a final response."""
     provider_wake_prefix: str = ""
@@ -39,6 +45,13 @@ class MainAgentBuildConfig:
     kb_agentic_mode: bool = False
     """Whether to use agentic mode for knowledge base retrieval.
     This will inject the knowledge base query tool into the main agent's toolset to allow dynamic querying."""
+    kb_retrieval_mode: str = ""
+    """Knowledge-base retrieval mode: '', 'auto', 'agentic', or 'hybrid'.
+    Empty string defers to ``kb_agentic_mode`` for backward compatibility."""
+    kb_min_score: float = 0.0
+    """Minimum relevance score threshold for automatic KB injection (0.0 disables filtering)."""
+    kb_auto_timeout_seconds: float = _AUTOMATIC_SEARCH_SECONDS
+    """Timeout in seconds for automatic KB retrieval (1.0 - 30.0, default 3.0)."""
     file_extract_enabled: bool = False
     """Whether to enable file content extraction for uploaded files."""
     file_extract_prov: str = "moonshotai"
@@ -80,6 +93,19 @@ class MainAgentBuildConfig:
     enable_message_delivery: bool = False
     """Provide the delivery tool when a proactive trigger has a destination."""
     group_message_history_enabled: bool = False
+    steering_preempt_grace_seconds: float = 8.0
+    """Maximum elapsed turn seconds within which same-sender steering may preempt."""
+
+    @property
+    def effective_kb_mode(self) -> str:
+        """Resolve the effective knowledge-base retrieval mode.
+
+        Returns:
+            One of ``"auto"``, ``"agentic"``, or ``"hybrid"``.
+        """
+        if self.kb_retrieval_mode in ("auto", "agentic", "hybrid"):
+            return self.kb_retrieval_mode
+        return "agentic" if self.kb_agentic_mode else "auto"
 
     @classmethod
     def from_config(cls, config: dict) -> MainAgentBuildConfig:
@@ -101,12 +127,33 @@ class MainAgentBuildConfig:
         misc = runner_config.get("misc", {})
         file_extract = settings.get("file_extract", {})
         tool_schema_mode = misc.get("tool_schema_mode", "full")
-        if tool_schema_mode not in ("skills_like", "full"):
+        if tool_schema_mode not in ("skills_like", "full", "deferred_tool_search"):
             logger.warning(
                 "Unsupported tool_schema_mode: %s, fallback to full",
                 tool_schema_mode,
             )
             tool_schema_mode = "full"
+        raw_grace = misc.get("steering_preempt_grace_seconds", 8.0)
+        if isinstance(raw_grace, bool):
+            steering_preempt_grace_seconds = 8.0
+        else:
+            try:
+                parsed_grace = float(raw_grace)
+                steering_preempt_grace_seconds = (
+                    max(0.0, parsed_grace) if math.isfinite(parsed_grace) else 8.0
+                )
+            except (TypeError, ValueError):
+                steering_preempt_grace_seconds = 8.0
+        raw_kb_mode = config.get("kb_retrieval_mode", "")
+        kb_retrieval_mode = (
+            raw_kb_mode.strip().lower() if isinstance(raw_kb_mode, str) else ""
+        )
+        if kb_retrieval_mode not in ("", "auto", "agentic", "hybrid"):
+            logger.warning(
+                "Unsupported kb_retrieval_mode: %s, fallback to kb_agentic_mode",
+                raw_kb_mode,
+            )
+            kb_retrieval_mode = ""
         return cls(
             tool_call_timeout=misc.get("tool_call_timeout", 120),
             max_steps=coerce_int_config(
@@ -121,6 +168,11 @@ class MainAgentBuildConfig:
                 "sanitize_context_by_modalities", False
             ),
             kb_agentic_mode=config.get("kb_agentic_mode", False),
+            kb_retrieval_mode=kb_retrieval_mode,
+            kb_min_score=relevance_score(config.get("kb_min_score")),
+            kb_auto_timeout_seconds=normalize_kb_auto_timeout_seconds(
+                config.get("kb_auto_timeout_seconds")
+            ),
             file_extract_enabled=file_extract.get("enable", False),
             file_extract_prov=file_extract.get("provider", "moonshotai"),
             file_extract_msh_api_key=file_extract.get("moonshotai_api_key", ""),
@@ -140,4 +192,5 @@ class MainAgentBuildConfig:
             ),
             timezone=config.get("timezone"),
             max_quoted_fallback_images=settings.get("max_quoted_fallback_images", 20),
+            steering_preempt_grace_seconds=steering_preempt_grace_seconds,
         )

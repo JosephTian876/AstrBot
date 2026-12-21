@@ -17,6 +17,10 @@ from .message_session import MessageSesion
 from .platform_metadata import PlatformMetadata
 
 
+class PlatformUnavailableError(ConnectionError):
+    """No route to the platform was available before dispatch."""
+
+
 class PlatformStatus(Enum):
     """平台运行状态"""
 

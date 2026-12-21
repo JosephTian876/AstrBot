@@ -9,6 +9,7 @@ from astrbot.core.agent.runners.deerflow.constants import (
 )
 from astrbot.core.agent.runners.deerflow.deerflow_api_client import DeerFlowAPIClient
 from astrbot.core.db.chat_usage import chat_usage
+from astrbot.core.db.conversation import ConversationConflictError
 from astrbot.core.utils.active_event_registry import active_event_registry
 
 from ..i18n import translate
@@ -126,13 +127,21 @@ class ConversationCommands:
                 umo,
                 agent_runner_type,
             )
-        else:
-            if cid:
+        elif cid:
+            try:
                 await self.context.conversation_manager.update_conversation(
                     umo,
                     cid,
                     history=[],
                 )
+            except ConversationConflictError:
+                # Retrying the reset on a fresh revision would erase new messages.
+                message.set_result(
+                    MessageEventResult().message(
+                        translate("reset_conflict", await self.context.get_locale(umo))
+                    )
+                )
+                return
 
         message.set_extra("_clean_group_context_session", True)
         message.set_result(

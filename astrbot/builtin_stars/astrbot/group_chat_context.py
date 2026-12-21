@@ -1,8 +1,9 @@
 import datetime
 import json
 import random
+import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 from astrbot import logger
 from astrbot.api import star
@@ -37,6 +38,8 @@ GROUP_HISTORY_HEADER = (
 )
 GROUP_HISTORY_FOOTER = "\n--- END CONTEXT ---\n</system_reminder>"
 DEFAULT_GROUP_MESSAGE_MAX_CNT = 1000
+ACTIVE_REPLY_DEDUP_TTL_SECONDS = 120.0
+ACTIVE_REPLY_DEDUP_LIMIT = 2048
 
 
 class GroupChatContext:
@@ -45,6 +48,7 @@ class GroupChatContext:
         self.context = context
         self.raw_records: dict[str, deque[str]] = defaultdict(deque)
         self._record_ids: dict[str, deque[str]] = defaultdict(deque)
+        self._active_reply_seen: OrderedDict[tuple[str, ...], float] = OrderedDict()
 
     def cfg(self, event: AstrMessageEvent):
         cfg = self.context.get_config(umo=event.unified_msg_origin)
@@ -113,14 +117,38 @@ class GroupChatContext:
             return False
         if event.get_message_type() != MessageType.GROUP_MESSAGE:
             return False
-        if event.is_at_or_wake_command:
+        if event.is_at_or_wake_command or event.get_extra("handlers_parsed_params", {}):
             return False
-        if cfg["ar_whitelist"] and (
-            event.unified_msg_origin not in cfg["ar_whitelist"]
-            and (
-                event.get_group_id() and event.get_group_id() not in cfg["ar_whitelist"]
-            )
+        group_id = event.get_group_id()
+        allowed = cfg["ar_whitelist"]
+        if (
+            allowed
+            and event.unified_msg_origin not in allowed
+            and (not group_id or group_id not in allowed)
         ):
+            return False
+
+        # A redelivery must not get another chance to draw, even if the first
+        # draw lost or another handler already answered the original message.
+        raw_id = getattr(event.message_obj, "message_id", None)
+        message_id = str(raw_id).strip() if raw_id is not None else ""
+        if message_id and message_id.casefold() not in {"none", "null"}:
+            key = (
+                str(event.unified_msg_origin or ""),
+                str(event.get_self_id() or ""),
+                str(group_id or ""),
+                str(event.get_sender_id() or ""),
+                message_id,
+            )
+            now = time.monotonic()
+            previous = self._active_reply_seen.get(key)
+            if previous is not None and now - previous < ACTIVE_REPLY_DEDUP_TTL_SECONDS:
+                return False
+            self._active_reply_seen[key] = now
+            self._active_reply_seen.move_to_end(key)
+            if len(self._active_reply_seen) > ACTIVE_REPLY_DEDUP_LIMIT:
+                self._active_reply_seen.popitem(last=False)
+        if event._has_send_oper or event.response_handled:
             return False
         match cfg["ar_method"]:
             case "possibility_reply":
@@ -194,7 +222,9 @@ class GroupChatContext:
 
         if records_to_inject:
             req.extra_user_content_parts.append(
-                TextPart(text=_format_group_history_block(records_to_inject))
+                TextPart(
+                    text=_format_group_history_block(records_to_inject)
+                ).mark_as_temp()
             )
 
     async def _format_message(self, event: AstrMessageEvent, cfg: dict) -> str:

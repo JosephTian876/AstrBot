@@ -2,8 +2,7 @@ from pathlib import Path
 
 from sqlalchemy.exc import IntegrityError  # type: ignore
 
-from astrbot.core import astrbot_config, logger
-from astrbot.core.i18n import get_config_locale, translate
+from astrbot.core import logger
 from astrbot.core.provider.manager import ProviderManager
 from astrbot.core.utils.astrbot_path import get_astrbot_knowledge_base_path
 
@@ -12,7 +11,8 @@ from .chunking.recursive import RecursiveCharacterChunker
 from .kb_db_sqlite import KBSQLiteDatabase
 from .kb_helper import KBHelper
 from .models import KBDocument, KnowledgeBase
-from .retrieval.manager import RetrievalManager, RetrievalResult
+from .query import format_context
+from .retrieval.manager import RetrievalAttempt, RetrievalManager
 from .retrieval.rank_fusion import RankFusion
 from .retrieval.sparse_retriever import SparseRetriever
 
@@ -288,6 +288,8 @@ class KnowledgeBaseManager:
         top_m_final: int = 5,
         locale: str | None = None,
         dense_weight: float | None = None,
+        *,
+        attempt: RetrievalAttempt | None = None,
     ) -> dict | None:
         """从指定知识库中检索相关内容"""
         kb_ids = []
@@ -297,10 +299,15 @@ class KnowledgeBaseManager:
             if kb_helper := await self.get_kb_by_name(kb_name):
                 if kb_helper.init_error:
                     unavailable_kbs.append((kb_name, kb_helper.init_error))
-                    logger.warning(f"知识库 {kb_name} 不可用: {kb_helper.init_error}")
+                    if attempt is not None:
+                        attempt.failed("source", "unavailable")
+                    continue
+                if kb_helper.kb.kb_id in kb_id_helper_map:
                     continue
                 kb_ids.append(kb_helper.kb.kb_id)
                 kb_id_helper_map[kb_helper.kb.kb_id] = kb_helper
+            elif attempt is not None:
+                attempt.failed("source", "missing")
 
         # all requested KBs are unavailable
         if not kb_ids and unavailable_kbs:
@@ -317,11 +324,10 @@ class KnowledgeBaseManager:
             top_k_fusion=top_k_fusion,
             top_m_final=top_m_final,
             dense_weight=dense_weight,
+            attempt=attempt,
         )
         if not results:
             return None
-
-        context_text = self._format_context(results, locale=locale)
 
         results_dict = [
             {
@@ -333,50 +339,21 @@ class KnowledgeBaseManager:
                 "chunk_index": r.metadata.get("chunk_index", 0),
                 "content": r.content,
                 "score": r.score,
+                "relevance_score": r.metadata.get("relevance_score"),
                 "char_count": r.metadata.get("char_count", 0),
+                **(
+                    {"additional_sources": r.metadata["additional_sources"]}
+                    if r.metadata.get("additional_sources")
+                    else {}
+                ),
             }
             for r in results
         ]
 
         return {
-            "context_text": context_text,
+            "context_text": format_context(results_dict, locale),
             "results": results_dict,
         }
-
-    def _format_context(
-        self,
-        results: list[RetrievalResult],
-        locale: str | None = None,
-    ) -> str:
-        """格式化知识上下文
-
-        Args:
-            results: 检索结果列表
-            locale: 可选语言代码
-
-        Returns:
-            str: 格式化的上下文文本
-
-        """
-        resolved_locale = (
-            locale if locale is not None else get_config_locale(astrbot_config)
-        )
-        lines = [translate("kb_context_header", locale=resolved_locale)]
-
-        for i, result in enumerate(results, 1):
-            lines.append(
-                translate(
-                    "kb_context_item",
-                    locale=resolved_locale,
-                    index=i,
-                    kb_name=result.kb_name,
-                    doc_name=result.doc_name,
-                    content=result.content,
-                    score=result.score,
-                )
-            )
-
-        return "\n".join(lines)
 
     async def terminate(self) -> None:
         """终止所有知识库实例,关闭数据库连接"""

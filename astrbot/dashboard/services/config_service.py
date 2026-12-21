@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from astrbot.core import file_token_service, logger
 from astrbot.core.astr_agent_runtime.computer import computer_client
 from astrbot.core.astr_agent_runtime.computer.booters.local import LocalShellComponent
+from astrbot.core.backup.constants import get_backup_directories
 from astrbot.core.config.agent import normalize_agent
 from astrbot.core.config.astrbot_config import AstrBotConfig
 from astrbot.core.config.default import (
@@ -29,7 +30,10 @@ from astrbot.core.db import BaseDatabase
 from astrbot.core.platform.register import platform_cls_map, platform_registry
 from astrbot.core.provider.register import provider_registry
 from astrbot.core.star.star import star_registry
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from astrbot.core.utils.astrbot_path import (
+    get_astrbot_plugin_data_path,
+    validate_astrbot_backup_dir,
+)
 from astrbot.core.utils.totp import (
     is_totp_enabled,
     revoke_user_trusted_devices,
@@ -246,6 +250,9 @@ def validate_config(
                 logger.debug(f"配置项 {path}{key} 没有类型定义, 跳过校验")
                 continue
             if value is None:
+                # Some plugins use an explicit null default for inheritance.
+                if not is_core and "default" in meta and meta["default"] is None:
+                    continue
                 data[key] = DEFAULT_VALUE_MAP[meta["type"]]
                 continue
 
@@ -333,6 +340,16 @@ def validate_config(
             **schema["misc_config_group"]["metadata"],
         }
         validate(data, meta_all)
+        raw_backup_dir = data.get("backup_dir")
+        if isinstance(raw_backup_dir, str) and raw_backup_dir.strip():
+            try:
+                validate_astrbot_backup_dir(
+                    raw_backup_dir,
+                    extra_protected_dirs=get_backup_directories().values(),
+                    check_writable=False,
+                )
+            except ValueError as exc:
+                errors.append(f"backup_dir: {exc}")
         provider_settings = data.get("provider_settings", {})
         defaults = get_local_permission_defaults(runtime.get("os") if runtime else None)
         permissions = (
@@ -541,7 +558,24 @@ def save_config(
         ValueError: If configuration validation fails.
     """
     if is_core:
-        post_config["agent"] = normalize_agent(post_config.get("agent"))
+        # Older forms may omit settings introduced after the form was loaded.
+        # The persisted top level is merged, but provider_settings is replaced.
+        if post_config is not config and isinstance(config, dict):
+            for key in ("backup_dir", "provider_settings"):
+                if post_config.get(key) is None:
+                    post_config.pop(key, None)
+            settings = post_config.get("provider_settings")
+            previous = config.get("provider_settings")
+            limit = "model_image_max_bytes_kb"
+            if (
+                isinstance(settings, dict)
+                and settings.get(limit) is None
+                and isinstance(previous, dict)
+                and limit in previous
+            ):
+                settings[limit] = previous[limit]
+        if "agent" in post_config:
+            post_config["agent"] = normalize_agent(post_config["agent"])
 
     try:
         if is_core:

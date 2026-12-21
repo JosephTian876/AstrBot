@@ -78,6 +78,10 @@ def event_context(event: "AstrMessageEvent") -> Iterator[None]:
                 current_message_event.reset(event_token)
 
 
+class MessageDeliveryError(Exception):
+    """The platform failed to acknowledge a send while consuming a response."""
+
+
 class AstrMessageEvent(abc.ABC):
     event_kind: str = "message"
     trace_name: str = "AstrMessageEvent"
@@ -160,6 +164,8 @@ class AstrMessageEvent(abc.ABC):
 
         self._has_send_oper = False
         """在此次事件中是否有过至少一次发送消息的操作"""
+        self.response_handled = False
+        """An explicit model request or a nonempty reply took ownership of this event."""
         self.call_llm = False
         """是否在此消息事件中禁止默认的 LLM 请求"""
         self._temporary_local_files: list[str] = []
@@ -608,11 +614,14 @@ class AstrMessageEvent(abc.ABC):
 
     """平台适配器"""
 
-    async def send(self, message: MessageChain) -> None:
+    async def send(self, message: MessageChain) -> dict[str, Any] | None:
         """发送消息到消息平台。
 
         Args:
             message (MessageChain): 消息链，具体使用方式请参考文档。
+
+        Returns:
+            A receipt for a single platform message when available.
 
         """
         if (

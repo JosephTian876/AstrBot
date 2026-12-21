@@ -104,6 +104,11 @@ class BackupRenameRequest(OpenModel):
     new_name: str | None = None
 
 
+class BackupSettingsUpdateRequest(OpenModel):
+    backup_dir: str | None = None
+    expected_revision: str | None = None
+
+
 class UpdateRequest(OpenModel):
     version: str | None = None
     proxy: str | None = None
@@ -690,6 +695,7 @@ class ConfigRouteUpsertRequest(BaseModel):
 
 
 class SessionRuleRequest(OpenModel):
+    if_persona_revision: str | None = Field(None, min_length=64, max_length=64)
     profile_id: str | None = Field(None, min_length=1, max_length=255)
     user_alias: str | None = Field(None, max_length=255)
     umo: str | None = None

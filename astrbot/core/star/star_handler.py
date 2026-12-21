@@ -74,6 +74,14 @@ class StarHandlerRegistry(Generic[T]):
     @overload
     def get_handlers_by_event_type(
         self,
+        event_type: Literal[EventType.OnLLMResponseIntermediateEvent],
+        only_activated=True,
+        plugins_name: list[str] | None = None,
+    ) -> list[StarHandlerMetadata[Callable[..., Awaitable[Any]]]]: ...
+
+    @overload
+    def get_handlers_by_event_type(
+        self,
         event_type: Literal[EventType.OnAgentBeginEvent],
         only_activated=True,
         plugins_name: list[str] | None = None,
@@ -165,6 +173,9 @@ class StarHandlerRegistry(Generic[T]):
                 plugin = star_map.get(handler.handler_module_path)
                 if not (plugin and plugin.activated):
                     continue
+                # Decorators register class handlers before the plugin instance exists.
+                if plugin.star_cls_type is not None and plugin.star_cls is None:
+                    continue
             # 过滤插件白名单
             if plugins_name is not None and plugins_name != ["*"]:
                 plugin = star_map.get(handler.handler_module_path)
@@ -228,7 +239,7 @@ class EventType(enum.Enum):
     AdapterMessageEvent = enum.auto()  # 收到适配器发来的消息
     OnWaitingLLMRequestEvent = enum.auto()  # 等待调用 LLM（在获取锁之前，仅通知）
     OnLLMRequestEvent = enum.auto()  # 收到 LLM 请求（可以是用户也可以是插件）
-    OnLLMResponseEvent = enum.auto()  # LLM 响应后
+    OnLLMResponseEvent = enum.auto()  # LLM response (final response)
     OnAgentBeginEvent = enum.auto()  # Agent 开始运行
     OnAgentDoneEvent = enum.auto()  # Agent 运行完成
     OnDecoratingResultEvent = enum.auto()  # 发送消息前
@@ -239,6 +250,7 @@ class EventType(enum.Enum):
     OnPluginErrorEvent = enum.auto()  # 插件处理消息异常时
     OnPluginLoadedEvent = enum.auto()  # 插件加载完成
     OnPluginUnloadedEvent = enum.auto()  # 插件卸载完成
+    OnLLMResponseIntermediateEvent = enum.auto()  # LLM response of a tool-calling round
 
 
 H = TypeVar("H", bound=Callable[..., Any])

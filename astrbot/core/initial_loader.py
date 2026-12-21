@@ -7,11 +7,13 @@
 
 import asyncio
 import signal
+import sys
 import traceback
 
 from astrbot.core import LogBroker, logger
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot.core.db import BaseDatabase
+from astrbot.core.desktop_runtime import is_desktop_managed_backend
 from astrbot.dashboard.server import AstrBotDashboard
 
 # docker stop 默认 10 秒后发送 SIGKILL，两段超时之和需小于它
@@ -57,6 +59,7 @@ class InitialLoader:
                 return
 
             core_task = core_lifecycle.start()
+            core_lifecycle.host_task = main_task
 
             webui_dir = self.webui_dir
 
@@ -82,8 +85,30 @@ class InitialLoader:
                 if sigterm_installed:
                     # 退出过程中忽略重复的 SIGTERM，避免打断 stop()
                     loop.add_signal_handler(signal.SIGTERM, lambda: None)
+                core_lifecycle.host_task = None
                 stop_task = asyncio.create_task(core_lifecycle.stop())
                 try:
+                    # Desktop maintenance has no container deadline. Allow plugin
+                    # writers to drain before closing the database.
+                    if core_lifecycle.shutdown_requested is True or (
+                        sys.platform == "win32" and is_desktop_managed_backend()
+                    ):
+                        core_lifecycle.dashboard_shutdown_event.set()
+                        try:
+                            # Tray and dashboard can both request shutdown. A
+                            # second cancellation must not race database disposal.
+                            for pending in (stop_task, task):
+                                while not pending.done():
+                                    try:
+                                        await asyncio.shield(pending)
+                                    except asyncio.CancelledError:
+                                        continue
+                                pending.result()
+                        finally:
+                            if not task.done():
+                                task.cancel()
+                                await asyncio.gather(task, return_exceptions=True)
+                        return
                     # 不用 wait_for：它会等待被取消的 stop() 结束，卡住时仍会挂起
                     await asyncio.wait({stop_task}, timeout=STOP_TIMEOUT)
                     if not stop_task.done():

@@ -83,6 +83,9 @@ _IMAGE_MAGIC_MIME_TYPES = (
     (b"MM\x00*", "image/tiff"),
 )
 
+# ISO BMFF brands that belong to still/animated images rather than video streams.
+_IMAGE_FTYP_BRANDS = {b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"}
+
 ANIMATED_MONTAGE_GRID = 3
 """Animated images become a grid x grid frame montage (contact sheet)."""
 
@@ -310,14 +313,18 @@ def _temp_media_path(media_type: str, suffix: str) -> Path:
 
 def _parse_base64_data_uri(data_uri: str) -> tuple[str | None, bytes]:
     """Parse a base64 data URI and return ``(mime_type, decoded_bytes)``."""
-    header, separator, payload = data_uri.partition(",")
+    header, separator, payload = data_uri.lstrip().partition(",")
     if not separator or not header.lower().startswith("data:"):
         raise ValueError("invalid data URI")
 
     header_body = header[5:]
     header_parts = header_body.split(";") if header_body else []
-    mime_type = header_parts[0].strip() if header_parts and header_parts[0] else None
-    if not any(part.lower() == "base64" for part in header_parts[1:]):
+    mime_type = (
+        header_parts[0].strip().lower()
+        if header_parts and header_parts[0].strip()
+        else None
+    )
+    if not any(part.strip().lower() == "base64" for part in header_parts[1:]):
         raise ValueError("data URI is not base64 encoded")
 
     return mime_type, _decode_base64_payload(
@@ -365,8 +372,8 @@ def describe_media_ref(media_ref: object | None) -> str:
             request. It may contain a signed URL or a large base64 payload.
 
     Returns:
-        A short description that avoids logging query strings, tokens, and base64
-        payload contents.
+        A short description that avoids logging embedded credentials, query
+        strings, tokens, and base64 payload contents.
     """
 
     if not media_ref:
@@ -375,11 +382,12 @@ def describe_media_ref(media_ref: object | None) -> str:
         return f"media ref type={type(media_ref).__name__}"
 
     ref_len = len(media_ref)
-    if media_ref.startswith("data:"):
-        comma_idx = media_ref.find(",")
-        header = media_ref[:comma_idx] if comma_idx != -1 else media_ref
-        payload_len = ref_len - comma_idx - 1 if comma_idx != -1 else 0
-        mime_type = header[5:].split(";", 1)[0] or "unknown"
+    ref_stripped = media_ref.lstrip()
+    if ref_stripped.lower().startswith("data:"):
+        comma_idx = ref_stripped.find(",")
+        header = ref_stripped[:comma_idx] if comma_idx != -1 else ref_stripped
+        payload_len = len(ref_stripped) - comma_idx - 1 if comma_idx != -1 else 0
+        mime_type = header[5:].split(";", 1)[0].strip().lower() or "unknown"
         return f"data URI mime={mime_type!r} payload_len={payload_len}"
 
     if media_ref.startswith("base64://"):
@@ -395,9 +403,10 @@ def describe_media_ref(media_ref: object | None) -> str:
     ):
         parsed = urlparse(media_ref)
         if parsed.scheme in {"http", "https"}:
+            host = parsed.netloc.rsplit("@", 1)[-1]
             filename = Path(unquote(parsed.path or "")).name
             suffix = f" file={filename!r}" if filename else ""
-            return f"{parsed.scheme} URL host={parsed.netloc!r}{suffix} len={ref_len}"
+            return f"{parsed.scheme} URL host={host!r}{suffix} len={ref_len}"
 
         if is_file_uri(media_ref):
             filename = Path(file_uri_to_path(media_ref)).name
@@ -680,7 +689,7 @@ async def _materialize_media_ref(
             )
         return _LocalMediaFile(path=path, mime_type=_guess_mime_type(path))
 
-    if media_ref.startswith("data:"):
+    if media_ref.lstrip().lower().startswith("data:"):
         mime_type, media_bytes = _parse_base64_data_uri(media_ref)
         target_suffix = _extension_from_mime_type(mime_type) or suffix
         if media_type == "image" and target_suffix == suffix:
@@ -972,7 +981,7 @@ class MediaResolver:
             target_format=target_format,
             preserve_mp3=preserve_mp3,
         ) as resolved:
-            return resolved.read_bytes()
+            return await asyncio.to_thread(resolved.read_bytes)
 
     async def to_base64(
         self,
@@ -1047,7 +1056,7 @@ class MediaResolver:
                 ):
                     mime_type = resolved.mime_type
                 is_legacy_base64_ref = self.media_ref.startswith("base64://")
-                is_remote_or_data_ref = self.media_ref.startswith(
+                is_remote_or_data_ref = self.media_ref.lstrip().lower().startswith(
                     ("http://", "https://", "data:")
                 ) or is_file_uri(self.media_ref)
                 if not is_legacy_base64_ref and not is_remote_or_data_ref:
@@ -1077,12 +1086,84 @@ class MediaResolver:
             finally:
                 resolved.cleanup()
 
+        if self.media_type == "video":
+            try:
+                resolved = await self._resolve_path(target_format=target_format)
+            except Exception as exc:  # noqa: BLE001
+                if strict or not is_recoverable_image_error(exc):
+                    raise
+                return None
+            try:
+                try:
+                    media_bytes = await asyncio.to_thread(resolved.read_bytes)
+                except OSError as exc:
+                    if strict or not is_recoverable_image_error(exc):
+                        raise
+                    return None
+
+                raw_mime = (resolved.mime_type or "").split(";", 1)[0].strip().lower()
+                header = media_bytes[:64]
+                is_valid_video = False
+                if raw_mime in {"video/mp4", "video/3gpp"}:
+                    is_valid_video = (
+                        len(header) >= 12
+                        and header[4:8] == b"ftyp"
+                        and header[8:12] not in _IMAGE_FTYP_BRANDS
+                    )
+                elif raw_mime in {"video/mov", "video/quicktime"}:
+                    is_valid_video = len(header) >= 8 and (
+                        (
+                            header[4:8] == b"ftyp"
+                            and len(header) >= 12
+                            and header[8:12] not in _IMAGE_FTYP_BRANDS
+                        )
+                        or header[4:8] in {b"moov", b"mdat", b"wide", b"free", b"skip"}
+                    )
+                elif raw_mime == "video/webm":
+                    is_valid_video = header.startswith(b"\x1a\x45\xdf\xa3")
+                elif raw_mime == "video/avi":
+                    is_valid_video = (
+                        len(header) >= 12
+                        and header[:4] == b"RIFF"
+                        and header[8:12] == b"AVI "
+                    )
+                elif raw_mime == "video/x-flv":
+                    is_valid_video = len(header) >= 4 and header[:3] == b"FLV"
+                elif raw_mime in {"video/mpeg", "video/mpg"}:
+                    is_valid_video = len(header) >= 4 and (
+                        header[:4] in {b"\x00\x00\x01\xba", b"\x00\x00\x01\xb3"}
+                        or (
+                            len(media_bytes) >= 189
+                            and header[0] == 0x47
+                            and media_bytes[188] == 0x47
+                        )
+                    )
+                elif raw_mime == "video/wmv":
+                    is_valid_video = header.startswith(
+                        b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+                    )
+
+                if not is_valid_video:
+                    if strict:
+                        raise ValueError(
+                            f"Invalid video file: {describe_media_ref(self.media_ref)}"
+                        )
+                    return None
+
+                return ResolvedMediaData(
+                    base64_data=base64.b64encode(media_bytes).decode("utf-8"),
+                    mime_type=raw_mime,
+                    format=resolved.format,
+                )
+            finally:
+                resolved.cleanup()
+
         async with self.as_path(
             target_format=target_format,
             preserve_mp3=preserve_mp3,
         ) as resolved:
             try:
-                media_bytes = resolved.read_bytes()
+                media_bytes = await asyncio.to_thread(resolved.read_bytes)
             except OSError:
                 if strict:
                     raise
@@ -1185,8 +1266,208 @@ def is_recoverable_image_error(error: Exception) -> bool:
     )
 
 
-MODEL_IMAGE_MAX_BYTES = 512 * 1024
-"""Model input image files must be strictly smaller than this limit."""
+MODEL_IMAGE_MAX_BYTES_DEFAULT_KB = 2048
+"""Default per-image byte cap in KiB (2 MiB); 0 disables the byte cap."""
+
+MODEL_IMAGE_MAX_BYTES = MODEL_IMAGE_MAX_BYTES_DEFAULT_KB * 1024
+"""Default model input image byte limit (2 MiB)."""
+
+MODEL_IMAGE_EXTREME_ASPECT_RATIO = 2.2
+"""Aspect ratio threshold (long/short) that activates tall/wide screenshot protection."""
+
+MODEL_IMAGE_TALL_SHORT_EDGE_MIN = 960
+"""Protected minimum short-edge resolution (px) for tall/wide screenshots."""
+
+MODEL_IMAGE_PIXEL_BUDGET = 2_600_000
+"""Total pixel budget (~1600x1600) for extreme aspect ratios and model-ready tool images."""
+
+MODEL_IMAGE_TALL_MAX_LONG_EDGE = 4096
+"""Safety ceiling on the longest edge for ultra-tall/wide screenshots."""
+
+MODEL_IMAGE_JPEG_QUALITY = 90
+"""JPEG encoding quality for model-view image previews."""
+
+MODEL_IMAGE_JPEG_SUBSAMPLING = 0
+"""Use 4:4:4 chroma subsampling so small colored text remains crisp."""
+
+
+def normalize_model_image_max_bytes_kb(value: object) -> int:
+    """Normalize configured ``model_image_max_bytes_kb``.
+
+    Accepts non-negative integers, integer-like floats, and integer strings.
+    ``0`` disables the per-image byte cap (dimension caps still apply).
+    ``None`` silently defaults to ``MODEL_IMAGE_MAX_BYTES_DEFAULT_KB`` (2048 KB).
+    """
+    if value is None:
+        return MODEL_IMAGE_MAX_BYTES_DEFAULT_KB
+    normalized: int | None = None
+    if isinstance(value, bool):
+        normalized = None
+    elif isinstance(value, int):
+        normalized = value
+    elif isinstance(value, float):
+        normalized = int(value) if math.isfinite(value) and value.is_integer() else None
+    elif isinstance(value, str):
+        try:
+            normalized = int(value.strip())
+        except ValueError:
+            normalized = None
+    if normalized is None or normalized < 0:
+        logger.warning(
+            "Invalid model_image_max_bytes_kb %r; falling back to %d KB.",
+            value,
+            MODEL_IMAGE_MAX_BYTES_DEFAULT_KB,
+        )
+        return MODEL_IMAGE_MAX_BYTES_DEFAULT_KB
+    return normalized
+
+
+def resolve_model_image_max_bytes(cfg: object) -> int:
+    """Resolve the effective per-image byte cap from config or ``provider_settings``.
+
+    Returns ``0`` when byte capping is disabled (dimension caps still apply),
+    otherwise the byte limit in bytes (default ``MODEL_IMAGE_MAX_BYTES``).
+    """
+    if not isinstance(cfg, dict):
+        return MODEL_IMAGE_MAX_BYTES
+    settings = (
+        cfg.get("provider_settings")
+        if isinstance(cfg.get("provider_settings"), dict)
+        else cfg
+    )
+    raw = settings.get("model_image_max_bytes_kb")
+    if raw is None:
+        return MODEL_IMAGE_MAX_BYTES
+    kb = normalize_model_image_max_bytes_kb(raw)
+    return 0 if kb == 0 else kb * 1024
+
+
+def resolve_model_image_limits(config: object) -> tuple[int, int]:
+    """Resolve both preview limits for input attachments and tool results.
+
+    Args:
+        config: Active configuration or its provider settings.
+
+    Returns:
+        Longest edge in pixels and per-image byte cap. Zero disables byte capping.
+    """
+    settings = config if isinstance(config, dict) else {}
+    settings = settings.get("provider_settings", settings)
+    options = (
+        settings.get("image_compress_options") if isinstance(settings, dict) else None
+    )
+    size = options.get("max_size") if isinstance(options, dict) else None
+    return normalize_model_image_max_size(size), resolve_model_image_max_bytes(settings)
+
+
+def _compute_model_image_target_size(
+    width: int,
+    height: int,
+    max_size: int,
+) -> tuple[int, int]:
+    """Compute target preview dimensions for a still image.
+
+    For extreme aspect ratios (``long / short >= 2.2``) when ``max_size`` is at
+    least the protected short-edge floor (960px), scales against a ~2.6M pixel
+    budget while preserving at least 960px on the short edge (bounded by a safe
+    long-edge ceiling) so tall phone screenshots stay readable.
+    """
+    short_edge = min(width, height)
+    long_edge = max(width, height)
+    if short_edge <= 0 or long_edge <= 0:
+        return width, height
+
+    aspect_ratio = long_edge / short_edge
+    if (
+        aspect_ratio >= MODEL_IMAGE_EXTREME_ASPECT_RATIO
+        and max_size >= MODEL_IMAGE_TALL_SHORT_EDGE_MIN
+    ):
+        pixel_budget = max(MODEL_IMAGE_PIXEL_BUDGET, max_size * max_size)
+        max_long_edge = max(MODEL_IMAGE_TALL_MAX_LONG_EDGE, max_size * 3)
+        pixels = width * height
+        if pixels <= pixel_budget and long_edge <= max_long_edge:
+            return width, height
+        budget_scale = (
+            math.sqrt(pixel_budget / pixels) if pixels > pixel_budget else 1.0
+        )
+        short_floor_scale = (
+            min(1.0, MODEL_IMAGE_TALL_SHORT_EDGE_MIN / short_edge)
+            if short_edge >= MODEL_IMAGE_TALL_SHORT_EDGE_MIN
+            else 1.0
+        )
+        scale = min(1.0, max(budget_scale, short_floor_scale))
+        if long_edge * scale > max_long_edge:
+            scale = min(scale, max_long_edge / long_edge)
+        if scale >= 1.0:
+            return width, height
+        target_w = max(1, round(width * scale))
+        target_h = max(1, round(height * scale))
+        if (
+            short_edge >= MODEL_IMAGE_TALL_SHORT_EDGE_MIN
+            and min(target_w, target_h) < MODEL_IMAGE_TALL_SHORT_EDGE_MIN
+            and long_edge * short_floor_scale <= max_long_edge
+        ):
+            target_w = max(1, math.ceil(width * short_floor_scale))
+            target_h = max(1, math.ceil(height * short_floor_scale))
+        return target_w, target_h
+
+    if long_edge <= max_size:
+        return width, height
+    scale = max_size / long_edge
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def is_tool_image_model_ready_sync(
+    file_path: str | Path,
+    *,
+    max_size: int,
+    max_bytes: int | None = None,
+) -> str | None:
+    """Return verified MIME type when a tool-returned image already fits model budgets.
+
+    Allows callers such as ``append_tool_result_images()`` to forward compliant
+    PNG/JPEG images directly without redundant re-encoding or double JPEG loss.
+    When ``max_bytes <= 0``, the byte cap is disabled while dimension/pixel and
+    format checks still apply. Returns ``None`` when ``prepare_model_image()``
+    should process the image.
+    """
+    effective_max_bytes = MODEL_IMAGE_MAX_BYTES if max_bytes is None else max_bytes
+    path = Path(file_path)
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+    if file_size <= 0 or file_size > MODEL_IMAGE_MAX_INPUT_BYTES:
+        return None
+    if effective_max_bytes > 0 and file_size >= effective_max_bytes:
+        return None
+    try:
+        with PILImage.open(path) as image:
+            if getattr(image, "n_frames", 1) > 1:
+                return None
+            if image.format not in {"PNG", "JPEG"}:
+                return None
+            if image.mode in {"I", "I;16", "CMYK"}:
+                return None
+            if image.getexif().get(274, 1) != 1:
+                return None
+            w, h = image.size
+            if w <= 0 or h <= 0:
+                return None
+            if max_size < MODEL_IMAGE_TALL_SHORT_EDGE_MIN:
+                if max(w, h) > max_size:
+                    return None
+            else:
+                pixel_budget = max(MODEL_IMAGE_PIXEL_BUDGET, max_size * max_size)
+                max_long_edge = max(MODEL_IMAGE_TALL_MAX_LONG_EDGE, max_size * 3)
+                if w * h > pixel_budget or max(w, h) > max_long_edge:
+                    return None
+            image.load()
+            return "image/jpeg" if image.format == "JPEG" else "image/png"
+    except Exception as exc:
+        if not is_recoverable_image_error(exc):
+            raise
+        return None
 
 
 def normalize_model_image_max_size(value: object) -> int:
@@ -1230,22 +1511,59 @@ def normalize_model_image_max_size(value: object) -> int:
     return normalized
 
 
+def _save_jpeg_bytes(
+    image: PILImage.Image,
+    *,
+    quality: int,
+    subsampling: int | None,
+    save_kwargs: dict[str, object],
+) -> bytes:
+    """Encode a frame as JPEG, retrying without Huffman optimization on buffer overflow.
+
+    Pillow's two-pass ``optimize=True`` JPEG encoder uses a fixed internal buffer
+    that can overflow on high-entropy 4:4:4 frames larger than ~1 MiB; retrying
+    with ``optimize=False`` streams directly without losing quality or chroma.
+    """
+    jpeg_kwargs: dict[str, object] = {
+        "quality": quality,
+        "optimize": True,
+        **save_kwargs,
+    }
+    if subsampling is not None and image.mode != "L":
+        jpeg_kwargs["subsampling"] = subsampling
+    with io.BytesIO() as buffer:
+        try:
+            image.save(buffer, "JPEG", **jpeg_kwargs)
+            return buffer.getvalue()
+        except OSError:
+            pass
+    jpeg_kwargs["optimize"] = False
+    with io.BytesIO() as buffer:
+        image.save(buffer, "JPEG", **jpeg_kwargs)
+        return buffer.getvalue()
+
+
 def _encode_image_frame_bytes(
     image: PILImage.Image,
     max_size: int | None = None,
+    *,
+    max_bytes: int | None = None,
 ) -> bytes:
-    """Encode an owned frame below the byte limit while preserving transparency.
+    """Encode an owned frame respecting dimension limits and optional byte cap.
 
     Args:
         image: Decoded frame owned by the caller; its pixels and metadata may change.
         max_size: Optional longest-edge limit; smaller images are not enlarged.
+        max_bytes: Optional strict byte cap; ``None`` uses ``MODEL_IMAGE_MAX_BYTES``,
+            and ``<= 0`` skips the byte-cap shrink loop while still honoring ``max_size``.
 
     Returns:
-        JPEG or transparent PNG bytes strictly below MODEL_IMAGE_MAX_BYTES.
+        JPEG or transparent PNG bytes.
 
     Raises:
-        ValueError: The image cannot fit the byte limit even at one pixel.
+        ValueError: The image cannot fit a positive byte limit even at one pixel.
     """
+    effective_max_bytes = MODEL_IMAGE_MAX_BYTES if max_bytes is None else max_bytes
     ImageOps.exif_transpose(image, in_place=True)
     has_alpha = "A" in image.getbands() or "transparency" in image.info
     icc_profile = image.info.get("icc_profile")
@@ -1257,14 +1575,41 @@ def _encode_image_frame_bytes(
         if has_alpha:
             if image.mode != "RGBA":
                 prepared = image.convert("RGBA")
+            # Strip unused fully-opaque alpha (common in desktop PNG screenshots)
+            # so they encode as crisp 4:4:4 JPEG instead of shrinking PNGs to fit.
+            if prepared.getchannel("A").getextrema() == (255, 255):
+                has_alpha = False
+                rgb = prepared.convert("RGB")
+                if prepared is not image:
+                    prepared.close()
+                prepared = rgb
         elif image.mode not in {"RGB", "L", "I", "I;16"}:
             prepared = image.convert("L" if image.mode == "1" else "RGB")
         if max_size is not None:
-            prepared.thumbnail(
-                (max_size, max_size),
-                PILImage.Resampling.LANCZOS,
-                reducing_gap=None if prepared.mode == "I;16" else 2.0,
-            )
+            w, h = prepared.size
+            short_edge = min(w, h)
+            long_edge = max(w, h)
+            if (
+                short_edge > 0
+                and (long_edge / short_edge) >= MODEL_IMAGE_EXTREME_ASPECT_RATIO
+                and max_size >= MODEL_IMAGE_TALL_SHORT_EDGE_MIN
+            ):
+                target_size = _compute_model_image_target_size(w, h, max_size)
+                if target_size != prepared.size:
+                    resized = prepared.resize(
+                        target_size,
+                        PILImage.Resampling.LANCZOS,
+                        reducing_gap=None if prepared.mode == "I;16" else 2.0,
+                    )
+                    if prepared is not image:
+                        prepared.close()
+                    prepared = resized
+            else:
+                prepared.thumbnail(
+                    (max_size, max_size),
+                    PILImage.Resampling.LANCZOS,
+                    reducing_gap=None if prepared.mode == "I;16" else 2.0,
+                )
         if prepared.mode in {"I", "I;16"}:
             # Normalize high-bit-depth pixels instead of clipping them to 255.
             low, high = prepared.getextrema()
@@ -1279,15 +1624,18 @@ def _encode_image_frame_bytes(
         prepared.info.clear()
         save_kwargs = {"icc_profile": icc_profile} if icc_profile else {}
         while True:
-            with io.BytesIO() as buffer:
-                if has_alpha:
+            if has_alpha:
+                with io.BytesIO() as buffer:
                     prepared.save(buffer, "PNG", **save_kwargs)
-                else:
-                    prepared.save(
-                        buffer, "JPEG", quality=85, optimize=True, **save_kwargs
-                    )
-                data = buffer.getvalue()
-            if len(data) < MODEL_IMAGE_MAX_BYTES:
+                    data = buffer.getvalue()
+            else:
+                data = _save_jpeg_bytes(
+                    prepared,
+                    quality=MODEL_IMAGE_JPEG_QUALITY,
+                    subsampling=MODEL_IMAGE_JPEG_SUBSAMPLING,
+                    save_kwargs=save_kwargs,
+                )
+            if effective_max_bytes <= 0 or len(data) < effective_max_bytes:
                 return data
             if save_kwargs:
                 # Oversized profiles must not defeat the byte limit.
@@ -1295,7 +1643,7 @@ def _encode_image_frame_bytes(
                 continue
             if prepared.size == (1, 1):
                 raise ValueError("Image cannot fit the model input byte limit")
-            scale = min(0.85, math.sqrt((MODEL_IMAGE_MAX_BYTES - 1) / len(data)) * 0.95)
+            scale = min(0.85, math.sqrt((effective_max_bytes - 1) / len(data)) * 0.95)
             prepared.thumbnail(
                 (
                     max(1, int(prepared.width * scale)),
@@ -1308,29 +1656,53 @@ def _encode_image_frame_bytes(
             prepared.close()
 
 
-def _prepare_model_image_sync(source_bytes: bytes, max_size: int) -> tuple[bytes, bool]:
+def _prepare_model_image_sync(
+    source_bytes: bytes,
+    max_size: int,
+    *,
+    max_bytes: int | None = None,
+) -> tuple[bytes, bool]:
     """Prepare a preview using a single opened source image.
 
     Args:
         source_bytes: Original encoded image content.
         max_size: Longest-edge limit for still images and animation montages.
+        max_bytes: Optional per-image byte cap; ``None`` uses ``MODEL_IMAGE_MAX_BYTES``,
+            ``<= 0`` disables byte capping while keeping dimension caps orthogonal.
 
     Returns:
         Encoded image bytes and whether they represent an animation montage.
     """
+    effective_max_bytes = MODEL_IMAGE_MAX_BYTES if max_bytes is None else max_bytes
     with PILImage.open(io.BytesIO(source_bytes)) as image:
         if getattr(image, "n_frames", 1) > 1:
-            return _extract_animation_montage_sync(image, max_size), True
+            return (
+                _extract_animation_montage_sync(
+                    image, max_size, max_bytes=effective_max_bytes
+                ),
+                True,
+            )
+        within_bounds = (
+            _compute_model_image_target_size(image.width, image.height, max_size)
+            == image.size
+        )
+        within_bytes = (
+            effective_max_bytes <= 0 or len(source_bytes) < effective_max_bytes
+        )
         if (
             image.format in {"PNG", "JPEG"}
-            and len(source_bytes) < MODEL_IMAGE_MAX_BYTES
-            and max(image.size) <= max_size
+            and image.mode not in {"I", "I;16", "CMYK"}
+            and within_bytes
+            and within_bounds
             and image.getexif().get(274, 1) == 1
         ):
             # Validate even byte-identical passthroughs without decoding twice.
             image.load()
             return source_bytes, False
-        return _encode_image_frame_bytes(image, max_size), False
+        return (
+            _encode_image_frame_bytes(image, max_size, max_bytes=effective_max_bytes),
+            False,
+        )
 
 
 def _even_frame_indices(total_frames: int, max_frames: int) -> list[int]:
@@ -1349,7 +1721,12 @@ def _even_frame_indices(total_frames: int, max_frames: int) -> list[int]:
     return sorted({round(i * (total_frames - 1) / (count - 1)) for i in range(count)})
 
 
-def _extract_animation_montage_sync(image: PILImage.Image, max_size: int) -> bytes:
+def _extract_animation_montage_sync(
+    image: PILImage.Image,
+    max_size: int,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
     """Tile evenly spaced animation frames into one white 3x3 preview.
 
     Args:
@@ -1409,7 +1786,7 @@ def _extract_animation_montage_sync(image: PILImage.Image, max_size: int) -> byt
                 finally:
                     if resized is not frame:
                         resized.close()
-        encoded = _encode_image_frame_bytes(canvas)
+        encoded = _encode_image_frame_bytes(canvas, max_bytes=max_bytes)
     finally:
         canvas.close()
     return encoded
@@ -1419,11 +1796,32 @@ class ImageInputTooLargeError(ValueError):
     """Raised with the retained source path when an image exceeds the input cap."""
 
 
+def _write_model_image_temp_file(
+    output_dir: Path,
+    suffix: str,
+    converted_bytes: bytes,
+    created_paths: list[Path],
+) -> Path:
+    """Create and populate a temporary model image file inside a worker thread."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix="model_image_", suffix=suffix, dir=output_dir)
+    output_path = Path(name)
+    created_paths.append(output_path)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(converted_bytes)
+    except BaseException:
+        output_path.unlink(missing_ok=True)
+        raise
+    return output_path
+
+
 async def prepare_model_image(
     image_ref: str,
     *,
     max_size: int,
     output_dir: Path,
+    max_bytes: int | None = None,
 ) -> tuple[str, bool, bool, str] | None:
     """Prepare an image, reusing compliant local files without copying them.
 
@@ -1443,7 +1841,7 @@ async def prepare_model_image(
     """
     try:
         async with MediaResolver(image_ref, media_type="image").as_path() as source:
-            input_size = source.path.stat().st_size
+            input_size = (await asyncio.to_thread(source.path.stat)).st_size
             if input_size > MODEL_IMAGE_MAX_INPUT_BYTES:
                 logger.warning(
                     "Skipping oversized image input (%d bytes): %s",
@@ -1454,26 +1852,38 @@ async def prepare_model_image(
                 raise ImageInputTooLargeError(str(source.path))
             image_bytes = await asyncio.to_thread(source.read_bytes)
             converted_bytes, is_montage = await asyncio.to_thread(
-                _prepare_model_image_sync, image_bytes, max_size
+                _prepare_model_image_sync,
+                image_bytes,
+                max_size,
+                max_bytes=max_bytes,
             )
             original_path = str(source.path)
             # Final image labels expose this original for later file-tool access.
             source.detach()
             if converted_bytes is image_bytes:
                 return original_path, is_montage, False, original_path
-        # Publish the working file synchronously after encoding, so cancellation
-        # cannot leave an untracked background write alive after this call.
-        output_dir.mkdir(parents=True, exist_ok=True)
         suffix = ".jpg" if converted_bytes.startswith(b"\xff\xd8") else ".png"
-        fd, name = tempfile.mkstemp(
-            prefix="model_image_", suffix=suffix, dir=output_dir
+        created_paths: list[Path] = []
+        write_fut = asyncio.ensure_future(
+            asyncio.to_thread(
+                _write_model_image_temp_file,
+                output_dir,
+                suffix,
+                converted_bytes,
+                created_paths,
+            )
         )
-        output_path = Path(name)
         try:
-            with os.fdopen(fd, "wb") as output:
-                output.write(converted_bytes)
-        except BaseException:
-            output_path.unlink(missing_ok=True)
+            output_path = await asyncio.shield(write_fut)
+        except asyncio.CancelledError:
+            # Wait for the worker write to settle before cleanup so cancellation
+            # cannot leave an untracked background write or orphaned temp file.
+            try:
+                await write_fut
+            except Exception:
+                pass
+            for created_path in created_paths:
+                created_path.unlink(missing_ok=True)
             raise
         return str(output_path), is_montage, True, original_path
     except ImageInputTooLargeError:
@@ -1956,23 +2366,29 @@ async def ensure_jpeg(image_path: str, output_path: str | None = None) -> str:
         return image_path
 
     source_path = Path(image_path)
-    if not source_path.exists():
+    if not await asyncio.to_thread(source_path.exists):
         return image_path
 
-    with PILImage.open(source_path) as opened_img:
-        image_format = str(opened_img.format or "").upper()
-        image_has_alpha = opened_img.mode in {"RGBA", "LA"} or (
-            opened_img.mode == "P" and "transparency" in opened_img.info
-        )
-        image_is_animated = (
-            getattr(opened_img, "is_animated", False)
-            or getattr(
-                opened_img,
-                "n_frames",
-                1,
+    def _inspect_image_for_jpeg() -> tuple[str, bool, bool]:
+        with PILImage.open(source_path) as opened_img:
+            fmt = str(opened_img.format or "").upper()
+            has_alpha = opened_img.mode in {"RGBA", "LA"} or (
+                opened_img.mode == "P" and "transparency" in opened_img.info
             )
-            > 1
-        )
+            is_animated = (
+                getattr(opened_img, "is_animated", False)
+                or getattr(
+                    opened_img,
+                    "n_frames",
+                    1,
+                )
+                > 1
+            )
+            return fmt, has_alpha, is_animated
+
+    image_format, image_has_alpha, image_is_animated = await asyncio.to_thread(
+        _inspect_image_for_jpeg
+    )
 
     if image_format == "JPEG" and source_path.suffix.lower() in {".jpg", ".jpeg"}:
         return image_path
@@ -2271,16 +2687,18 @@ async def compress_image(
             encoded,
             error_message="invalid image data URI payload",
         )
-        if len(image_source) < min_file_size_bytes and not _exceeds_max_size(
-            image_source
+        if len(image_source) < min_file_size_bytes and not await asyncio.to_thread(
+            _exceeds_max_size, image_source
         ):
             return url_or_path
     else:
         local_path = Path(url_or_path)
-        if not local_path.exists():
+        if not await asyncio.to_thread(local_path.exists):
             return url_or_path
-        if local_path.stat().st_size < min_file_size_bytes and not _exceeds_max_size(
-            local_path
+        if (
+            await asyncio.to_thread(local_path.stat)
+        ).st_size < min_file_size_bytes and not await asyncio.to_thread(
+            _exceeds_max_size, local_path
         ):
             return url_or_path
         image_source = local_path

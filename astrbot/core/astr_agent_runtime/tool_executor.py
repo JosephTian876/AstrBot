@@ -105,8 +105,7 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                     logger.error(
                         "Failed to convert handoff image component at index %d: %s",
                         idx,
-                        e,
-                        exc_info=True,
+                        type(e).__name__,
                     )
         return urls
 
@@ -205,8 +204,8 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                     )
                 except Exception as e:  # noqa: BLE001
                     logger.error(
-                        f"Background task {task_id} failed: {e!s}",
-                        exc_info=True,
+                        "Background tool task failed (%s)",
+                        type(e).__name__,
                     )
 
             task = asyncio.create_task(_run_in_background())
@@ -448,8 +447,8 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                 )
             except Exception as e:  # noqa: BLE001
                 logger.error(
-                    f"Background handoff {task_id} ({tool.name}) failed: {e!s}",
-                    exc_info=True,
+                    "Background handoff failed (%s)",
+                    type(e).__name__,
                 )
 
         task = asyncio.create_task(_run_handoff_in_background())
@@ -685,8 +684,8 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
                                     )
                                 except Exception as e:
                                     logger.error(
-                                        f"Tool 直接发送消息失败: {e}",
-                                        exc_info=True,
+                                        "Tool delivery failed (%s)",
+                                        type(e).__name__,
                                     )
                         yield None
                 except TimeoutError:

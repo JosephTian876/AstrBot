@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from typing import Any
 
@@ -15,6 +17,8 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.session_overrides import (
     OVERRIDE_KEY,
     OVERRIDE_TYPES,
+    PERSONA_PATHS,
+    persona_path,
     update_overrides,
 )
 from astrbot.core.umo_alias import (
@@ -335,6 +339,28 @@ class SessionManagementService:
             "available_rule_keys": AVAILABLE_SESSION_RULE_KEYS,
         }
 
+    def _persona_state(self, umo: str, binding: dict, profile_id: str) -> dict:
+        """Identify the active field and detect stale persona edits independently."""
+        acm = self.core_lifecycle.astrbot_config_mgr
+        base = acm.confs.get(profile_id, acm.default_conf)
+        runtime = base.get("agent", {}).get("runtime", "astrbot")
+        path = persona_path(runtime)
+        inherited = base
+        for part in path.split("."):
+            inherited = inherited.get(part) if isinstance(inherited, dict) else None
+        state = (
+            umo,
+            binding.get("profile_id"),
+            profile_id,
+            runtime,
+            inherited,
+            binding.get("overrides", {}).get(path),
+        )
+        return {
+            "persona_path": path,
+            "persona_revision": hashlib.sha256(json.dumps(state).encode()).hexdigest(),
+        }
+
     async def get_session_overrides(
         self, umo: str, profile_id: str | None = None
     ) -> dict:
@@ -383,6 +409,7 @@ class SessionManagementService:
             selected_profile_id = None
         return {
             **self.build_umo_info(umo, aliases),
+            **self._persona_state(umo, binding, profile["id"]),
             "profile": profile,
             "profile_id": selected_profile_id,
             "routing_profile": routing_profile,
@@ -420,12 +447,29 @@ class SessionManagementService:
             or profile_id not in self.core_lifecycle.astrbot_config_mgr.confs
         ):
             raise SessionManagementServiceError("Unknown configuration profile")
+
+        def check_persona(binding: dict) -> None:
+            acm = self.core_lifecycle.astrbot_config_mgr
+            selected = (
+                profile_id if "profile_id" in payload else binding.get("profile_id")
+            )
+            if selected not in acm.confs:
+                selected = acm.get_conf_info(umo, follow_route=True)["id"]
+            state = self._persona_state(umo, binding, selected)
+            if payload["if_persona_revision"] != state["persona_revision"] or set(
+                changes
+            ).intersection(PERSONA_PATHS) != {state["persona_path"]}:
+                raise ValueError("Session persona changed. Reload before saving.")
+
         try:
             await update_overrides(
                 umo,
                 changes,
                 profile_id=profile_id,
                 update_profile="profile_id" in payload,
+                validate_binding=check_persona
+                if "if_persona_revision" in payload
+                else None,
             )
         except ValueError as exc:
             raise SessionManagementServiceError(str(exc)) from exc

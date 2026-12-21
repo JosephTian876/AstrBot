@@ -4,7 +4,7 @@ import enum
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from deprecated import deprecated
 
@@ -220,7 +220,12 @@ class ProviderRequest:
     """附加的上次请求后工具调用的结果。参考: https://platform.openai.com/docs/guides/function-calling#handling-function-calls"""
     model: str | None = None
     """模型名称，为 None 时使用提供商的默认模型"""
+    retrieval_query: str | None = None
+    """Optional clean query text used for knowledge-base retrieval."""
+    _kb_retrieved: bool = field(default=False, init=False, repr=False, compare=False)
+    """Internal per-request flag tracking whether automatic KB retrieval already ran."""
     _plugin_id: str | None = field(default=None, init=False, repr=False)
+    _image_original_paths: dict[str, str] = field(default_factory=dict, repr=False)
 
     def __repr__(self) -> str:
         return (
@@ -311,6 +316,11 @@ class ProviderRequest:
             content_blocks.append({"type": "text", "text": "[音频]"})
 
         # 2. 额外的内容块（系统提醒、指令等）
+        orig_map = (
+            self._image_original_paths
+            if isinstance(getattr(self, "_image_original_paths", None), dict)
+            else {}
+        )
         if self.extra_user_content_parts:
             for part in self.extra_user_content_parts:
                 dumped = (
@@ -322,6 +332,13 @@ class ProviderRequest:
                     image_url = dumped.get("image_url")
                     url = image_url.get("url") if isinstance(image_url, dict) else None
                     if isinstance(url, str) and url:
+                        original_path = (
+                            getattr(part, "_cas_original_path", None)
+                            if isinstance(part, ContentPart)
+                            else part.get("_cas_original_path")
+                            if isinstance(part, dict)
+                            else None
+                        ) or orig_map.get(url)
                         try:
                             resolved = await resolve_image_ref_to_base64_data(url)
                         except Exception as exc:
@@ -346,11 +363,19 @@ class ProviderRequest:
                                 "url": resolved.to_data_url(),
                             },
                         }
+                        if (
+                            isinstance(original_path, str)
+                            and original_path
+                            and original_path != url
+                            and not dumped.get("_no_save")
+                        ):
+                            dumped["_cas_original_path"] = original_path
                 content_blocks.append(dumped)
 
         # 3. Read image references without resizing or transcoding.
         if self.image_urls:
             for image_url in self.image_urls:
+                original_path = orig_map.get(image_url)
                 try:
                     image_data = await resolve_image_ref_to_base64_data(image_url)
                 except Exception as exc:
@@ -368,12 +393,17 @@ class ProviderRequest:
                     )
                     image_capture_failed = True
                     continue
-                content_blocks.append(
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": image_data.to_data_url()},
-                    },
-                )
+                block: dict[str, Any] = {
+                    "type": "image_url",
+                    "image_url": {"url": image_data.to_data_url()},
+                }
+                if (
+                    isinstance(original_path, str)
+                    and original_path
+                    and original_path != image_url
+                ):
+                    block["_cas_original_path"] = original_path
+                content_blocks.append(block)
 
         # 4. 音频内容
         if self.audio_urls:
@@ -428,6 +458,62 @@ class TokenUsage:
     """The number of input cached tokens."""
     output: int = 0
     """The number of output tokens."""
+    # Optional receipt fields describe one request. Aggregates retain the
+    # existing numerical contract and never masquerade as provider receipts.
+    reported_input: int | None = field(default=None, compare=False)
+    reported_cached: int | None = field(default=None, compare=False)
+    reported_output: int | None = field(default=None, compare=False)
+    reported_total: int | None = field(default=None, compare=False)
+    cache_creation: int | None = field(default=None, compare=False)
+    estimated_output: int | None = field(default=None, compare=False)
+    source: Literal["provider", "derived", "estimated", "unknown"] = field(
+        default="unknown", compare=False
+    )
+
+    @classmethod
+    def from_report(
+        cls,
+        *,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        cached: int | None = None,
+        creation: int | None = None,
+        total: int | None = None,
+    ) -> TokenUsage:
+        """Normalize one receipt without guessing missing cache fields.
+
+        Args:
+            input_tokens: Total input, including cache reads and writes once.
+            output_tokens: Reported output, including billed reasoning.
+            cached: Explicit cache reads, including an observed zero.
+            creation: Explicit cache writes, already counted in the input.
+            total: Independently reported total.
+
+        Returns:
+            Arithmetic counts alongside the original optional measurements.
+        """
+
+        def count(value: int | None) -> int | None:
+            return value if type(value) is int and value >= 0 else None
+
+        inputs, output = count(input_tokens), count(output_tokens)
+        cached, creation, total = count(cached), count(creation), count(total)
+        if inputs is not None and (cached or 0) + (creation or 0) > inputs:
+            cached = creation = None
+        reported = any(
+            value is not None for value in (inputs, output, cached, creation, total)
+        )
+        return cls(
+            input_other=max(0, (inputs or 0) - (cached or 0)),
+            input_cached=cached or 0,
+            output=output or 0,
+            reported_input=inputs,
+            reported_cached=cached,
+            reported_output=output,
+            reported_total=total,
+            cache_creation=creation,
+            source="provider" if reported else "unknown",
+        )
 
     @property
     def total(self) -> int:
@@ -488,6 +574,12 @@ class LLMResponse:
     """The usage of the response. For chunked responses, it's the usage of the chunk; for non-chunked responses, it's the usage of the response."""
     context_token_usage: int | None = None
     """Provider estimate of tokens retained in the conversation after this response."""
+    request_id: str | None = None
+    attempt_id: str | None = None
+    provider_id: str | None = None
+    provider_model: str | None = None
+    candidate_tools: int | None = None
+    sent_tools: int | None = None
 
     def __init__(
         self,
@@ -574,8 +666,11 @@ class LLMResponse:
                 "function": {
                     "name": self.tools_call_name[idx],
                     # backslashreplace re-escapes lone surrogates as \uXXXX so
-                    # the request body stays valid UTF-8.
-                    "arguments": json.dumps(tool_call_arg, ensure_ascii=False)
+                    # the request body stays valid UTF-8; sort_keys keeps
+                    # tool-call argument prefixes deterministic for KV-cache.
+                    "arguments": json.dumps(
+                        tool_call_arg, ensure_ascii=False, sort_keys=True
+                    )
                     .encode("utf-8", "backslashreplace")
                     .decode("utf-8"),
                 },
@@ -598,8 +693,11 @@ class LLMResponse:
                     function=ToolCall.FunctionBody(
                         name=self.tools_call_name[idx],
                         # backslashreplace re-escapes lone surrogates as \uXXXX
-                        # so the request body stays valid UTF-8.
-                        arguments=json.dumps(tool_call_arg, ensure_ascii=False)
+                        # so the request body stays valid UTF-8; sort_keys keeps
+                        # tool-call argument prefixes deterministic for KV-cache.
+                        arguments=json.dumps(
+                            tool_call_arg, ensure_ascii=False, sort_keys=True
+                        )
                         .encode("utf-8", "backslashreplace")
                         .decode("utf-8"),
                     ),

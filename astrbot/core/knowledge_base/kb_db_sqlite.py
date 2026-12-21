@@ -338,8 +338,8 @@ class KBSQLiteDatabase:
             delete_stmt = delete(KBDocument).where(col(KBDocument.doc_id) == doc_id)
             await session.execute(delete_stmt)
 
-        # 在 vec db 中删除相关向量
-        await vec_db.delete_documents(metadata_filters={"kb_doc_id": doc_id})
+            # Keep document metadata on vector or chunk deletion failure.
+            await vec_db.delete_documents(metadata_filters={"kb_doc_id": doc_id})
 
     # ===== 多媒体查询 =====
 

@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import random
 import re
+import time
 from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from openai import (
@@ -35,6 +38,7 @@ from astrbot.core.agent.tool import ToolSet
 from astrbot.core.exceptions import EmptyModelOutputError
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.provider.entities import LLMResponse, TokenUsage, ToolCallsResult
+from astrbot.core.provider.request_context import current_request, share_chat_budget
 from astrbot.core.utils.media_utils import (
     describe_media_ref,
     resolve_media_ref_to_base64_data,
@@ -48,7 +52,7 @@ from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
 
 from ..headers import build_conversation_headers
 from ..register import register_provider_adapter
-from .chat_request import chat_request
+from .chat_request import chat_request, grant_protocol_compat_retry
 from .request_retry import retry_provider_request
 
 
@@ -58,10 +62,41 @@ from .request_retry import retry_provider_request
 )
 class ProviderOpenAIOfficial(Provider):
     _ERROR_TEXT_CANDIDATE_MAX_CHARS = 4096
+    _OFFICIAL_OPENAI_HOSTS = frozenset({"api.openai.com"})
+    _PROMPT_CACHE_NEGATIVE_TTL_SECONDS: float = 1800.0
+    _PROMPT_CACHE_EXTRA_FIELDS = frozenset(
+        {"prompt_cache_key", "prompt_cache_retention"}
+    )
+    _UNSUPPORTED_EXTRA_FIELD_PATTERNS = (
+        "extra inputs are not permitted",
+        "unrecognized request argument",
+        "unknown field",
+        "additional properties are not allowed",
+        "unexpected keyword",
+        "unknown parameter",
+        "unsupported parameter",
+    )
     _EMPTY_OBJECT_PROPERTIES_ERROR_PATTERNS = (
         "should be non-empty for object type",
         "must be non-empty for object type",
     )
+    _accepts_prompt_cache_persona_id = True
+
+    @property
+    def supports_omitting_historical_reasoning(self) -> bool:
+        """Whether prior plain assistant text alone is valid on this exact route.
+
+        The native Chat Completions assistant message accepts role and content.
+        Responses items, signed tool chains and relay protocols are independent.
+        """
+        if (
+            type(self) is not ProviderOpenAIOfficial
+            or "api_version" in getattr(self, "provider_config", {})
+            or type(getattr(self, "client", None)) is not AsyncOpenAI
+        ):
+            return False
+        # SDK releases expose either httpx or httpx2 URL objects.
+        return str(self.client.base_url).rstrip("/") == "https://api.openai.com/v1"
 
     @classmethod
     def _truncate_error_text_candidate(cls, text: str) -> str:
@@ -188,6 +223,107 @@ class ProviderOpenAIOfficial(Provider):
             return True
         return False
 
+    @staticmethod
+    def _extract_http_status_code(exc: Exception) -> int | None:
+        """Extract an integer HTTP status code from an SDK or transport error."""
+        for attr in ("status_code", "status", "code"):
+            value = getattr(exc, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        response = getattr(exc, "response", None)
+        resp_status = getattr(response, "status_code", None)
+        if isinstance(resp_status, int) and not isinstance(resp_status, bool):
+            return resp_status
+        body = getattr(exc, "body", None)
+        err_obj = body.get("error") if isinstance(body, dict) else None
+        err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+        if isinstance(err_code, int) and not isinstance(err_code, bool):
+            return err_code
+        return None
+
+    def _prompt_cache_neg_cache(self) -> dict[tuple[str, str], float]:
+        """Return lazy per-instance negative cache for rejected cache fields."""
+        cache = getattr(self, "_unsupported_prompt_cache_fields", None)
+        if cache is None:
+            cache = {}
+            self._unsupported_prompt_cache_fields = cache
+        return cache
+
+    def _resolve_cache_model_name(
+        self,
+        payloads: dict[str, Any] | None = None,
+        extra_body: dict[str, Any] | None = None,
+        model_name: str | None = None,
+    ) -> str:
+        if isinstance(model_name, str) and model_name.strip():
+            return model_name.strip()
+        if isinstance(extra_body, dict) and isinstance(extra_body.get("model"), str):
+            if extra_body["model"].strip():
+                return extra_body["model"].strip()
+        if isinstance(payloads, dict) and isinstance(payloads.get("model"), str):
+            if payloads["model"].strip():
+                return payloads["model"].strip()
+        cfg = getattr(self, "provider_config", None)
+        if isinstance(cfg, dict) and isinstance(cfg.get("model"), str):
+            if cfg["model"].strip():
+                return cfg["model"].strip()
+        raw_model = getattr(self, "model_name", None)
+        return raw_model.strip() if isinstance(raw_model, str) else ""
+
+    def _is_prompt_cache_field_unsupported(
+        self,
+        model_name: str,
+        field_name: str,
+    ) -> bool:
+        cache = self._prompt_cache_neg_cache()
+        return time.monotonic() < cache.get((model_name, field_name), 0.0)
+
+    def _mark_prompt_cache_field_unsupported(
+        self,
+        model_name: str,
+        field_name: str,
+    ) -> None:
+        cache = self._prompt_cache_neg_cache()
+        cache[(model_name, field_name)] = (
+            time.monotonic() + self._PROMPT_CACHE_NEGATIVE_TTL_SECONDS
+        )
+
+    def _detect_rejected_prompt_cache_fields(
+        self,
+        exc: Exception,
+        active_extra_body: dict[str, Any],
+        active_payloads: dict[str, Any],
+        *,
+        auto_prompt_cache_fields: frozenset[str],
+    ) -> set[str]:
+        """Identify auto-injected prompt cache fields rejected by an upstream relay."""
+        if not auto_prompt_cache_fields:
+            return set()
+        status_code = self._extract_http_status_code(exc)
+        if status_code not in (400, 422):
+            return set()
+        present = {
+            field
+            for field in auto_prompt_cache_fields
+            if field in active_extra_body or field in active_payloads
+        }
+        if not present:
+            return set()
+        candidates = [
+            candidate.lower() for candidate in self._extract_error_text_candidates(exc)
+        ]
+        if not candidates:
+            return set()
+        combined = " ".join(candidates)
+        explicitly_named = {field for field in present if field in combined}
+        if explicitly_named:
+            return explicitly_named
+        if any(
+            pattern in combined for pattern in self._UNSUPPORTED_EXTRA_FIELD_PATTERNS
+        ):
+            return present
+        return set()
+
     @asynccontextmanager
     async def _open_chat_request(
         self,
@@ -197,14 +333,17 @@ class ProviderOpenAIOfficial(Provider):
         stream: bool,
         conversation_id: str | None,
         request_max_retries: int | None,
+        retry_rate_limits: bool = True,
+        auto_prompt_cache_fields: frozenset[str] = frozenset(),
     ) -> AsyncIterator[tuple[Any, Any]]:
-        """Open a chat completion request with legacy empty-schema 400 fallback.
+        """Open a chat completion request with relay-safe compatibility fallbacks.
 
         Defaults to sending standard JSON Schema ``parameters`` (including
-        ``properties: {}``) for zero-argument tools. If an upstream legacy
-        Gemini OpenAI-compatible endpoint rejects empty object properties with
-        HTTP 400 before a response/stream is opened, retries once on a shallow
-        copy with empty ``parameters`` omitted and the same pinned API key.
+        ``properties: {}``) for zero-argument tools and any configured prompt
+        cache hints. If an upstream relay rejects auto-injected prompt cache
+        fields (HTTP 400/422) or empty object properties (HTTP 400) before a
+        response/stream is opened, retries on a shallow copy with incompatible
+        fields stripped and negatively caches unsupported cache fields.
 
         Args:
             payloads: Top-level SDK request keyword arguments (not mutated on fallback).
@@ -212,6 +351,9 @@ class ProviderOpenAIOfficial(Provider):
             stream: Whether to request a streaming response.
             conversation_id: Optional conversation ID for correlation headers.
             request_max_retries: Transport retry budget forwarded to ``chat_request``.
+            retry_rate_limits: Whether ``chat_request`` should retry HTTP 429s.
+            auto_prompt_cache_fields: Cache hint keys injected from provider config
+                that may safely be downgraded on incompatible relays.
 
         Yields:
             Tuple of ``(response_or_stream, chat_attempt)`` from ``chat_request``.
@@ -247,6 +389,7 @@ class ProviderOpenAIOfficial(Provider):
             return self.client.chat.completions.create(**request_kwargs)
 
         retried_omit_empty_params = False
+        remaining_auto_cache_fields = set(auto_prompt_cache_fields)
         while True:
             # Track whether chat_request entered and yielded: retries are only
             # safe before yield (opening the request), never after stream chunks
@@ -260,37 +403,60 @@ class ProviderOpenAIOfficial(Provider):
                     _create_request,
                     streaming=stream,
                     conversation_id=conversation_id,
+                    wire_tools=active_extra_body.get(
+                        "tools", active_payloads.get("tools")
+                    )
+                    or (),
+                    wire_messages=active_extra_body.get(
+                        "messages", active_payloads.get("messages")
+                    ),
                     max_attempts=request_max_retries,
+                    retry_rate_limits=retry_rate_limits,
                 ) as result:
                     entered = True
                     yield result
                 return
             except Exception as exc:
-                if entered or retried_omit_empty_params:
+                if entered:
+                    raise
+                rejected_cache_fields = self._detect_rejected_prompt_cache_fields(
+                    exc,
+                    active_extra_body,
+                    active_payloads,
+                    auto_prompt_cache_fields=frozenset(remaining_auto_cache_fields),
+                )
+                if rejected_cache_fields:
+                    for field_name in sorted(rejected_cache_fields):
+                        self._mark_prompt_cache_field_unsupported(
+                            model_name, field_name
+                        )
+                    remaining_auto_cache_fields -= rejected_cache_fields
+                    active_extra_body = {
+                        k: v
+                        for k, v in active_extra_body.items()
+                        if k not in rejected_cache_fields
+                    }
+                    active_payloads = {
+                        k: v
+                        for k, v in active_payloads.items()
+                        if k not in rejected_cache_fields
+                    }
+                    logger.info(
+                        "OpenAI-compatible endpoint rejected %s for model %s "
+                        "(HTTP %s); retrying without rejected cache field(s) and "
+                        "cooling down for %ds.",
+                        ", ".join(sorted(rejected_cache_fields)),
+                        model_name,
+                        self._extract_http_status_code(exc),
+                        int(self._PROMPT_CACHE_NEGATIVE_TTL_SECONDS),
+                    )
+                    grant_protocol_compat_retry(self)
+                    continue
+                if retried_omit_empty_params:
                     raise
                 # Only match HTTP 400 responses whose body indicates legacy
                 # Gemini OpenAPI 3.0 rejection of empty OBJECT properties.
-                status_code: int | None = None
-                for attr in ("status_code", "status", "code"):
-                    value = getattr(exc, attr, None)
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        status_code = value
-                        break
-                if status_code is None:
-                    response = getattr(exc, "response", None)
-                    resp_status = getattr(response, "status_code", None)
-                    if isinstance(resp_status, int) and not isinstance(
-                        resp_status, bool
-                    ):
-                        status_code = resp_status
-                if status_code is None:
-                    body = getattr(exc, "body", None)
-                    err_obj = body.get("error") if isinstance(body, dict) else None
-                    err_code = (
-                        err_obj.get("code") if isinstance(err_obj, dict) else None
-                    )
-                    if isinstance(err_code, int) and not isinstance(err_code, bool):
-                        status_code = err_code
+                status_code = self._extract_http_status_code(exc)
                 if status_code != 400 or not any(
                     pattern in candidate.lower()
                     for candidate in self._extract_error_text_candidates(exc)
@@ -610,22 +776,160 @@ class ProviderOpenAIOfficial(Provider):
                 provider_id,
             )
 
+    def _apply_prompt_cache_key(
+        self,
+        payloads: dict[str, Any],
+        extra_body: dict[str, Any],
+        *,
+        conversation_id: str | None = None,
+        persona_id: str | None = None,
+        model_name: str | None = None,
+    ) -> bool:
+        """Attach a relay-safe ``prompt_cache_key`` when absent and eligible.
+
+        Preserves any explicit ``custom_extra_body["prompt_cache_key"]`` as the
+        highest-precedence value. Automatic emission is restricted to official
+        ``api.openai.com`` endpoints (excluding Azure) unless explicitly enabled
+        via ``provider_config["enable_prompt_cache_key"]`` (``"auto"``/``"on"``/``"off"``).
+
+        Args:
+            payloads: Top-level SDK request keyword arguments.
+            extra_body: Extra JSON body fields merged into the outgoing request.
+            conversation_id: Conversation identifier used for routing stability.
+            persona_id: Optional persona identifier included in the key hash.
+            model_name: Optional resolved model identifier for negative caching.
+
+        Returns:
+            ``True`` when ``prompt_cache_key`` was auto-injected into ``extra_body``,
+            otherwise ``False``.
+        """
+        custom_extra_body = self.provider_config.get("custom_extra_body")
+        configured_key_present = False
+        configured_key: Any = None
+        if isinstance(custom_extra_body, dict):
+            cur: Any = custom_extra_body
+            for _ in range(8):
+                if "prompt_cache_key" in cur:
+                    configured_key_present = True
+                    configured_key = cur["prompt_cache_key"]
+                nested = cur.get("extra_body")
+                if isinstance(nested, dict):
+                    cur = nested
+                else:
+                    break
+        if configured_key_present:
+            payloads.pop("prompt_cache_key", None)
+            extra_body["prompt_cache_key"] = configured_key
+            return False
+        if "prompt_cache_key" in payloads or "prompt_cache_key" in extra_body:
+            return False
+        resolved_model = self._resolve_cache_model_name(
+            payloads, extra_body, model_name
+        )
+        if self._is_prompt_cache_field_unsupported(resolved_model, "prompt_cache_key"):
+            return False
+        explicit = self.provider_config.get("enable_prompt_cache_key")
+        if explicit is not None and explicit != "":
+            if isinstance(explicit, str):
+                norm = explicit.strip().lower()
+                if norm == "auto":
+                    explicit = None
+                else:
+                    should_emit = norm in {"1", "true", "yes", "on"}
+            else:
+                should_emit = bool(explicit)
+        if explicit is None or explicit == "":
+            if self.provider_config.get("api_version"):
+                should_emit = False
+            else:
+                api_base = str(self.provider_config.get("api_base") or "").strip()
+                if not api_base:
+                    client_base_url = getattr(
+                        getattr(self, "client", None), "base_url", None
+                    )
+                    api_base = (
+                        str(client_base_url).strip()
+                        if client_base_url is not None
+                        else ""
+                    )
+                if not api_base:
+                    should_emit = True
+                else:
+                    parsed = urlparse(api_base)
+                    should_emit = parsed.scheme in {"https", "http"} and (
+                        (parsed.hostname or "").lower() in self._OFFICIAL_OPENAI_HOSTS
+                    )
+        if not should_emit or not isinstance(conversation_id, str):
+            return False
+        cleaned_cid = conversation_id.strip()
+        if not cleaned_cid:
+            return False
+        persona_token = persona_id.strip() if isinstance(persona_id, str) else ""
+        raw = f"{cleaned_cid}:{persona_token}"
+        extra_body["prompt_cache_key"] = hashlib.sha256(
+            raw.encode("utf-8")
+        ).hexdigest()[:32]
+        return True
+
+    _VALID_PROMPT_CACHE_RETENTIONS = frozenset({"in_memory", "24h"})
+
+    def _apply_prompt_cache_retention(
+        self,
+        payloads: dict[str, Any],
+        extra_body: dict[str, Any],
+        *,
+        model_name: str | None = None,
+    ) -> bool:
+        """Attach ``prompt_cache_retention`` when configured and not negatively cached."""
+        if (
+            "prompt_cache_retention" in payloads
+            or "prompt_cache_retention" in extra_body
+        ):
+            return False
+        resolved_model = self._resolve_cache_model_name(
+            payloads, extra_body, model_name
+        )
+        if self._is_prompt_cache_field_unsupported(
+            resolved_model, "prompt_cache_retention"
+        ):
+            return False
+        retention = self.provider_config.get("prompt_cache_retention")
+        if (
+            isinstance(retention, str)
+            and (normalized := retention.strip().lower())
+            in self._VALID_PROMPT_CACHE_RETENTIONS
+        ):
+            extra_body["prompt_cache_retention"] = normalized
+            return True
+        return False
+
     def _apply_provider_specific_request_overrides(
         self,
         extra_body: dict[str, Any],
-    ) -> None:
+        *,
+        payloads: dict[str, Any] | None = None,
+        model_name: str | None = None,
+    ) -> set[str]:
         self._unwrap_nested_extra_body(extra_body)
+        injected_cache_fields: set[str] = set()
+        if self._apply_prompt_cache_retention(
+            payloads or {},
+            extra_body,
+            model_name=model_name,
+        ):
+            injected_cache_fields.add("prompt_cache_retention")
 
         if self.provider_config.get("provider") != "ollama":
-            return
+            return injected_cache_fields
         if not self._ollama_disable_thinking_enabled():
-            return
+            return injected_cache_fields
 
         # Ollama's OpenAI-compatible endpoint reliably maps reasoning_effort=none
         # to think=false, while direct think=false passthrough is not stable.
         extra_body.pop("reasoning", None)
         extra_body.pop("think", None)
         extra_body["reasoning_effort"] = "none"
+        return injected_cache_fields
 
     async def get_models(self):
         try:
@@ -842,6 +1146,8 @@ class ProviderOpenAIOfficial(Provider):
         *,
         request_max_retries: int | None = None,
         conversation_id: str | None = None,
+        persona_id: str | None = None,
+        retry_rate_limits: bool = True,
     ) -> LLMResponse:
         if tools:
             tool_list = (
@@ -853,8 +1159,12 @@ class ProviderOpenAIOfficial(Provider):
                 payloads["tools"] = tool_list
                 payloads["tool_choice"] = payloads.get("tool_choice", "auto")
 
-        # 不在默认参数中的参数放在 extra_body 中
+        # 读取并合并 custom_extra_body 配置；请求级参数优先覆盖默认配置
         extra_body = {}
+        custom_extra_body = self.provider_config.get("custom_extra_body", {})
+        if isinstance(custom_extra_body, dict):
+            extra_body.update(custom_extra_body)
+
         to_del = []
         for key in payloads:
             if key not in self.default_params:
@@ -862,12 +1172,22 @@ class ProviderOpenAIOfficial(Provider):
                 to_del.append(key)
         for key in to_del:
             del payloads[key]
-
-        # 读取并合并 custom_extra_body 配置
-        custom_extra_body = self.provider_config.get("custom_extra_body", {})
-        if isinstance(custom_extra_body, dict):
-            extra_body.update(custom_extra_body)
-        self._apply_provider_specific_request_overrides(extra_body)
+        model_name = (
+            extra_body.get("model") or payloads.get("model") or self.get_model()
+        )
+        auto_cache_fields = self._apply_provider_specific_request_overrides(
+            extra_body,
+            payloads=payloads,
+            model_name=model_name,
+        )
+        if self._apply_prompt_cache_key(
+            payloads,
+            extra_body,
+            conversation_id=conversation_id,
+            persona_id=persona_id,
+            model_name=model_name,
+        ):
+            auto_cache_fields.add("prompt_cache_key")
 
         self._sanitize_assistant_messages(payloads)
 
@@ -877,6 +1197,8 @@ class ProviderOpenAIOfficial(Provider):
             stream=False,
             conversation_id=conversation_id,
             request_max_retries=request_max_retries,
+            retry_rate_limits=retry_rate_limits,
+            auto_prompt_cache_fields=frozenset(auto_cache_fields),
         ) as (completion, request):
             if isinstance(completion, ChatCompletion):
                 usage = completion.usage
@@ -885,16 +1207,9 @@ class ProviderOpenAIOfficial(Provider):
                 if usage is not None:
                     request.usage = self._extract_usage(usage)
 
-        if not isinstance(completion, ChatCompletion):
-            raise Exception(
-                f"API 返回的 completion 类型错误：{type(completion)}: {completion}。",
-            )
-
-        logger.debug(f"completion: {completion}")
-
-        llm_response = await self._parse_openai_completion(completion, tools)
-
-        return llm_response
+            if not isinstance(completion, ChatCompletion):
+                raise TypeError("Unexpected response type from Chat Completions")
+            return await self._parse_openai_completion(completion, tools)
 
     async def _query_stream(
         self,
@@ -903,6 +1218,8 @@ class ProviderOpenAIOfficial(Provider):
         *,
         request_max_retries: int | None = None,
         conversation_id: str | None = None,
+        persona_id: str | None = None,
+        retry_rate_limits: bool = True,
     ) -> AsyncGenerator[LLMResponse, None]:
         """流式查询API，逐步返回结果"""
         if tools:
@@ -930,7 +1247,22 @@ class ProviderOpenAIOfficial(Provider):
                 to_del.append(key)
         for key in to_del:
             del payloads[key]
-        self._apply_provider_specific_request_overrides(extra_body)
+        model_name = (
+            extra_body.get("model") or payloads.get("model") or self.get_model()
+        )
+        auto_cache_fields = self._apply_provider_specific_request_overrides(
+            extra_body,
+            payloads=payloads,
+            model_name=model_name,
+        )
+        if self._apply_prompt_cache_key(
+            payloads,
+            extra_body,
+            conversation_id=conversation_id,
+            persona_id=persona_id,
+            model_name=model_name,
+        ):
+            auto_cache_fields.add("prompt_cache_key")
 
         self._sanitize_assistant_messages(payloads)
 
@@ -957,8 +1289,11 @@ class ProviderOpenAIOfficial(Provider):
             stream=True,
             conversation_id=conversation_id,
             request_max_retries=request_max_retries,
+            retry_rate_limits=retry_rate_limits,
+            auto_prompt_cache_fields=frozenset(auto_cache_fields),
         ) as (stream, request):
             async for chunk in stream:
+                request.mark_first_chunk()
                 choice = chunk.choices[0] if chunk.choices else None
                 delta = choice.delta if choice else None
                 choice_usage = getattr(choice, "usage", None)
@@ -1062,22 +1397,20 @@ class ProviderOpenAIOfficial(Provider):
                 if not chunk.usage and choice_usage:
                     # Some gateways only return usage on the choice (AstrBot #6614).
                     state.current_completion_snapshot.usage = choice_usage
-                if _y or (delta and delta.tool_calls):
-                    request.mark_first_token()
                 if _y:
+                    if (llm_response.completion_text or "").strip():
+                        request.mark_first_token()
                     yield llm_response
 
-        try:
-            final_completion = state.get_final_completion()
-        except (LengthFinishReasonError, ContentFilterFinishReasonError):
-            # SDK refuses parsed output for cut-off finish reasons, but the snapshot
-            # holds the accumulated reply; drop incomplete tool calls.
-            final_completion = state.current_completion_snapshot
-            tools = None
-        except Exception as e:
-            logger.error("get_final_completion error: " + str(e))
-            return
-        yield await self._parse_openai_completion(final_completion, tools)
+            try:
+                final_completion = state.get_final_completion()
+            except (LengthFinishReasonError, ContentFilterFinishReasonError):
+                # SDK refuses parsed output for cut-off finish reasons, but the snapshot
+                # holds the accumulated reply; drop incomplete tool calls.
+                final_completion = state.current_completion_snapshot
+                tools = None
+            llm_response = await self._parse_openai_completion(final_completion, tools)
+        yield llm_response
 
     def _extract_reasoning_content(
         self,
@@ -1108,18 +1441,18 @@ class ProviderOpenAIOfficial(Provider):
     def _extract_usage(self, usage: CompletionUsage | dict) -> TokenUsage:
         if isinstance(usage, dict):
             usage = CompletionUsage.model_construct(**usage)
-        details = usage.prompt_tokens_details
+        details = getattr(usage, "prompt_tokens_details", None)
         if isinstance(details, dict):
-            cached = details.get("cached_tokens") or 0
+            cached = details.get("cached_tokens")
         else:
-            cached = getattr(details, "cached_tokens", 0) or 0
-        cached = cached if isinstance(cached, int) else 0
-        prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
-        completion_tokens = getattr(usage, "completion_tokens", 0) or 0
-        return TokenUsage(
-            input_other=prompt_tokens - cached,
-            input_cached=cached,
-            output=completion_tokens,
+            cached = getattr(details, "cached_tokens", None)
+        if cached is None:
+            cached = getattr(usage, "prompt_cache_hit_tokens", None)
+        return TokenUsage.from_report(
+            input_tokens=getattr(usage, "prompt_tokens", None),
+            cached=cached,
+            output_tokens=getattr(usage, "completion_tokens", None),
+            total=getattr(usage, "total_tokens", None),
         )
 
     @staticmethod
@@ -1317,7 +1650,6 @@ class ProviderOpenAIOfficial(Provider):
             and not has_reasoning_output
             and not llm_response.tools_call_args
         ):
-            logger.error(f"OpenAI completion has no usable output: {completion}.")
             raise EmptyModelOutputError(
                 "OpenAI completion has no usable output. "
                 f"response_id={completion.id}, finish_reason={choice.finish_reason}"
@@ -1379,6 +1711,9 @@ class ProviderOpenAIOfficial(Provider):
         model = model or self.get_model()
 
         payloads = {"messages": context_query, "model": model}
+        reasoning_effort = kwargs.get("reasoning_effort")
+        if reasoning_effort is not None:
+            payloads["reasoning_effort"] = reasoning_effort
 
         self._finally_convert_payload(payloads)
 
@@ -1467,16 +1802,22 @@ class ProviderOpenAIOfficial(Provider):
         image_fallback_used: bool = False,
     ) -> tuple:
         """处理API错误并尝试恢复"""
+        request = current_request.get()
+        if request is not None and request.budget.exhausted:
+            raise e
         if "429" in str(e):
-            logger.warning(
-                f"API 调用过于频繁，尝试使用其他 Key 重试。当前 Key: {chosen_key[:12]}",
-            )
-            # 最后一次不等待
-            if retry_cnt < max_retries - 1:
-                await asyncio.sleep(1)
             if chosen_key in available_api_keys:
                 available_api_keys.remove(chosen_key)
             if len(available_api_keys) > 0:
+                if (
+                    request is not None
+                    and request.budget.deadline is not None
+                    and time.monotonic() + 1 >= request.budget.deadline
+                ):
+                    raise e
+                logger.warning("Provider rate limited the request. Trying another key.")
+                if retry_cnt < max_retries - 1:
+                    await asyncio.sleep(1)
                 chosen_key = random.choice(available_api_keys)
                 return (
                     False,
@@ -1489,20 +1830,8 @@ class ProviderOpenAIOfficial(Provider):
                 )
             raise e
         if "maximum context length" in str(e) or "context length" in str(e).lower():
-            logger.warning(
-                f"上下文长度超过限制。尝试弹出最早的记录然后重试。当前记录条数: {len(context_query)}",
-            )
-            await self.pop_record(context_query)
-            payloads["messages"] = context_query
-            return (
-                False,
-                chosen_key,
-                available_api_keys,
-                payloads,
-                context_query,
-                func_tool,
-                image_fallback_used,
-            )
+            # Only the runner knows how to compact complete request/tool pairs.
+            raise e
         if "The model is not a VLM" in str(e):  # siliconcloud
             if image_fallback_used or not self._context_contains_image(context_query):
                 raise e
@@ -1568,6 +1897,7 @@ class ProviderOpenAIOfficial(Provider):
 
         raise e
 
+    @share_chat_budget
     async def text_chat(
         self,
         prompt=None,
@@ -1582,9 +1912,13 @@ class ProviderOpenAIOfficial(Provider):
         extra_user_content_parts=None,
         tool_choice: Literal["auto", "required"] = "auto",
         request_max_retries: int | None = None,
+        reasoning_effort: str | None = None,
         **kwargs,
     ) -> LLMResponse:
         conversation_id = kwargs.pop("conversation_id", None)
+        persona_id = kwargs.pop("persona_id", None)
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
         payloads, context_query = await self._prepare_chat_payload(
             prompt,
             image_urls,
@@ -1613,6 +1947,20 @@ class ProviderOpenAIOfficial(Provider):
                 query_kwargs = {}
                 if conversation_id:
                     query_kwargs["conversation_id"] = conversation_id
+                if persona_id:
+                    try:
+                        query_params = inspect.signature(self._query).parameters
+                    except (TypeError, ValueError):
+                        query_params = {}
+                    if "persona_id" in query_params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in query_params.values()
+                    ):
+                        query_kwargs["persona_id"] = persona_id
+                # Skip inner 429 retries while backup keys exist so the outer
+                # loop rotates immediately instead of stalling on one key.
+                if len(available_api_keys) > 1:
+                    query_kwargs["retry_rate_limits"] = False
                 llm_response = await self._query(
                     payloads,
                     func_tool,
@@ -1651,6 +1999,7 @@ class ProviderOpenAIOfficial(Provider):
             raise last_exception
         return llm_response
 
+    @share_chat_budget
     async def text_chat_stream(
         self,
         prompt=None,
@@ -1664,10 +2013,14 @@ class ProviderOpenAIOfficial(Provider):
         model=None,
         tool_choice: Literal["auto", "required"] = "auto",
         request_max_retries: int | None = None,
+        reasoning_effort: str | None = None,
         **kwargs,
     ) -> AsyncGenerator[LLMResponse, None]:
         """流式对话，与服务商交互并逐步返回结果"""
         conversation_id = kwargs.pop("conversation_id", None)
+        persona_id = kwargs.pop("persona_id", None)
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
         payloads, context_query = await self._prepare_chat_payload(
             prompt,
             image_urls,
@@ -1687,13 +2040,27 @@ class ProviderOpenAIOfficial(Provider):
         image_fallback_used = False
 
         last_exception = None
-        retry_cnt = 0
+        output_started = False
         for retry_cnt in range(max_retries):
             try:
                 self.client.api_key = chosen_key
                 query_kwargs = {}
                 if conversation_id:
                     query_kwargs["conversation_id"] = conversation_id
+                if persona_id:
+                    try:
+                        stream_params = inspect.signature(self._query_stream).parameters
+                    except (TypeError, ValueError):
+                        stream_params = {}
+                    if "persona_id" in stream_params or any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD
+                        for p in stream_params.values()
+                    ):
+                        query_kwargs["persona_id"] = persona_id
+                # Skip inner 429 retries while backup keys exist so the outer
+                # loop rotates immediately instead of stalling on one key.
+                if len(available_api_keys) > 1:
+                    query_kwargs["retry_rate_limits"] = False
                 async with aclosing(
                     self._query_stream(
                         payloads,
@@ -1703,9 +2070,16 @@ class ProviderOpenAIOfficial(Provider):
                     )
                 ) as responses:
                     async for response in responses:
+                        output_started |= bool(
+                            response.completion_text
+                            or response.tools_call_name
+                            or (response.result_chain and response.result_chain.chain)
+                        )
                         yield response
-                break
+                return
             except Exception as e:
+                if output_started:
+                    raise
                 last_exception = e
                 (
                     success,
@@ -1727,12 +2101,9 @@ class ProviderOpenAIOfficial(Provider):
                     image_fallback_used=image_fallback_used,
                 )
                 if success:
-                    break
+                    return
 
-        if retry_cnt == max_retries - 1:
-            logger.error(f"API 调用失败，重试 {max_retries} 次仍然失败。")
-            if last_exception is None:
-                raise Exception("未知错误")
+        if last_exception is not None:
             raise last_exception
 
     async def _remove_image_from_context(self, contexts: list):

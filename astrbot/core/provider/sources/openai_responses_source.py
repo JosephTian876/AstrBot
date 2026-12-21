@@ -1,7 +1,8 @@
 import copy
 import inspect
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from openai.types.responses import Response
@@ -16,7 +17,7 @@ from astrbot.core.provider.entities import LLMResponse, TokenUsage, ToolCallsRes
 
 from ..headers import build_conversation_headers
 from ..register import register_provider_adapter
-from .chat_request import chat_request
+from .chat_request import chat_request, grant_protocol_compat_retry
 from .openai_source import ProviderOpenAIOfficial
 
 
@@ -302,27 +303,15 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
 
         return payloads, context_query
 
-    async def _query(
+    def _prepare_responses_extra_body(
         self,
-        payloads: dict,
+        payloads: dict[str, Any],
         tools: ToolSet | None,
         *,
-        request_max_retries: int | None = None,
         conversation_id: str | None = None,
-    ) -> LLMResponse:
-        """Send a non-streaming Responses API request.
-
-        Args:
-            payloads: Prepared Responses API payload.
-            tools: Functions available to the model.
-            request_max_retries: Maximum transport-level request attempts.
-
-        Returns:
-            Normalized AstrBot LLM response.
-
-        Raises:
-            TypeError: If the SDK returns an unexpected response type.
-        """
+        persona_id: str | None = None,
+    ) -> tuple[dict[str, Any], frozenset[str]]:
+        """Normalize tools, stateless flags, and relay-safe prompt cache hints."""
         if tools:
             response_tools = []
             for tool in tools.openai_schema():
@@ -341,6 +330,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
             if key not in self.default_params:
                 extra_body[key] = payloads.pop(key)
 
+        self._unwrap_nested_extra_body(extra_body)
         reasoning_effort = extra_body.pop("reasoning_effort", None)
         if reasoning_effort is not None and "reasoning" not in extra_body:
             extra_body["reasoning"] = {"effort": reasoning_effort}
@@ -351,31 +341,156 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         payloads.pop("conversation", None)
         payloads["store"] = False
 
-        async with chat_request(
-            self,
-            "OpenAI Responses",
-            extra_body.get("model") or payloads.get("model") or self.get_model(),
-            lambda: self.client.responses.create(
-                **payloads,
-                stream=False,
-                extra_body=extra_body,
-                extra_headers=build_conversation_headers(conversation_id),
-            ),
+        model_name = (
+            extra_body.get("model") or payloads.get("model") or self.get_model()
+        )
+        auto_cache_fields: set[str] = set()
+        if self._apply_prompt_cache_retention(
+            payloads,
+            extra_body,
+            model_name=model_name,
+        ):
+            auto_cache_fields.add("prompt_cache_retention")
+        if self._apply_prompt_cache_key(
+            payloads,
+            extra_body,
             conversation_id=conversation_id,
-            max_attempts=request_max_retries,
+            persona_id=persona_id,
+            model_name=model_name,
+        ):
+            auto_cache_fields.add("prompt_cache_key")
+        return extra_body, frozenset(auto_cache_fields)
+
+    @asynccontextmanager
+    async def _open_responses_request(
+        self,
+        payloads: dict[str, Any],
+        extra_body: dict[str, Any],
+        *,
+        stream: bool,
+        conversation_id: str | None,
+        request_max_retries: int | None,
+        auto_prompt_cache_fields: frozenset[str] = frozenset(),
+    ) -> AsyncIterator[tuple[Any, Any]]:
+        """Open a Responses API call with safe relay downgrade for cache hints."""
+        model_name = (
+            extra_body.get("model") or payloads.get("model") or self.get_model()
+        )
+        active_payloads = payloads
+        active_extra_body = extra_body
+        remaining_auto_cache_fields = set(auto_prompt_cache_fields)
+
+        while True:
+            entered = False
+            try:
+                async with chat_request(
+                    self,
+                    "OpenAI Responses",
+                    model_name,
+                    lambda: self.client.responses.create(
+                        **active_payloads,
+                        stream=stream,
+                        extra_body=active_extra_body,
+                        extra_headers=build_conversation_headers(conversation_id),
+                    ),
+                    streaming=stream,
+                    conversation_id=conversation_id,
+                    wire_tools=active_extra_body.get(
+                        "tools", active_payloads.get("tools")
+                    )
+                    or (),
+                    wire_messages=active_extra_body.get(
+                        "input", active_payloads.get("input")
+                    ),
+                    wire_system=active_extra_body.get(
+                        "instructions", active_payloads.get("instructions")
+                    ),
+                    max_attempts=request_max_retries,
+                ) as result:
+                    entered = True
+                    yield result
+                return
+            except Exception as exc:
+                if entered:
+                    raise
+                rejected_cache_fields = self._detect_rejected_prompt_cache_fields(
+                    exc,
+                    active_extra_body,
+                    active_payloads,
+                    auto_prompt_cache_fields=frozenset(remaining_auto_cache_fields),
+                )
+                if not rejected_cache_fields:
+                    raise
+                for field_name in sorted(rejected_cache_fields):
+                    self._mark_prompt_cache_field_unsupported(model_name, field_name)
+                remaining_auto_cache_fields -= rejected_cache_fields
+                active_extra_body = {
+                    k: v
+                    for k, v in active_extra_body.items()
+                    if k not in rejected_cache_fields
+                }
+                active_payloads = {
+                    k: v
+                    for k, v in active_payloads.items()
+                    if k not in rejected_cache_fields
+                }
+                logger.info(
+                    "OpenAI Responses endpoint rejected %s for model %s "
+                    "(HTTP %s); retrying without rejected cache field(s) and "
+                    "cooling down for %ds.",
+                    ", ".join(sorted(rejected_cache_fields)),
+                    model_name,
+                    self._extract_http_status_code(exc),
+                    int(self._PROMPT_CACHE_NEGATIVE_TTL_SECONDS),
+                )
+                grant_protocol_compat_retry(self)
+
+    async def _query(
+        self,
+        payloads: dict,
+        tools: ToolSet | None,
+        *,
+        request_max_retries: int | None = None,
+        conversation_id: str | None = None,
+        persona_id: str | None = None,
+    ) -> LLMResponse:
+        """Send a non-streaming Responses API request.
+
+        Args:
+            payloads: Prepared Responses API payload.
+            tools: Functions available to the model.
+            request_max_retries: Maximum transport-level request attempts.
+            conversation_id: Conversation identifier used for headers and cache key.
+            persona_id: Optional persona identifier included in cache key derivation.
+
+        Returns:
+            Normalized AstrBot LLM response.
+
+        Raises:
+            TypeError: If the SDK returns an unexpected response type.
+        """
+        extra_body, auto_cache_fields = self._prepare_responses_extra_body(
+            payloads,
+            tools,
+            conversation_id=conversation_id,
+            persona_id=persona_id,
+        )
+
+        async with self._open_responses_request(
+            payloads,
+            extra_body,
+            stream=False,
+            conversation_id=conversation_id,
+            request_max_retries=request_max_retries,
+            auto_prompt_cache_fields=auto_cache_fields,
         ) as (response, request):
             request.usage = self._extract_response_usage(response)
             if self._field(response, "status") == "failed":
                 request.status = "error"
 
-        if not isinstance(response, Response):
-            raise TypeError(
-                f"Responses API returned an unexpected type: {type(response)}: "
-                f"{response}."
-            )
-
-        logger.debug("response: %s", response)
-        return await self._parse_response(response, tools)
+            if not isinstance(response, Response):
+                raise TypeError("Unexpected response type from the Responses API")
+            return await self._parse_response(response, tools)
 
     async def _query_stream(
         self,
@@ -384,6 +499,7 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         *,
         request_max_retries: int | None = None,
         conversation_id: str | None = None,
+        persona_id: str | None = None,
     ) -> AsyncGenerator[LLMResponse, None]:
         """Send a streaming Responses API request.
 
@@ -391,6 +507,8 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
             payloads: Prepared Responses API payload.
             tools: Functions available to the model.
             request_max_retries: Maximum transport-level request attempts.
+            conversation_id: Conversation identifier used for headers and cache key.
+            persona_id: Optional persona identifier included in cache key derivation.
 
         Yields:
             Text/reasoning deltas followed by one complete normalized response.
@@ -398,50 +516,24 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         Raises:
             EmptyModelOutputError: If the stream ends without a terminal event.
         """
-        if tools:
-            response_tools = []
-            for tool in tools.openai_schema():
-                function = tool.get("function", {})
-                response_tools.append({"type": "function", **function})
-            if response_tools:
-                payloads["tools"] = response_tools
-                payloads["tool_choice"] = payloads.get("tool_choice", "auto")
-
-        extra_body: dict[str, Any] = {}
-        custom_extra_body = self.provider_config.get("custom_extra_body", {})
-        if isinstance(custom_extra_body, dict):
-            extra_body.update(custom_extra_body)
-
-        for key in list(payloads):
-            if key not in self.default_params:
-                extra_body[key] = payloads.pop(key)
-
-        reasoning_effort = extra_body.pop("reasoning_effort", None)
-        if reasoning_effort is not None and "reasoning" not in extra_body:
-            extra_body["reasoning"] = {"effort": reasoning_effort}
-        extra_body.pop("previous_response_id", None)
-        extra_body.pop("conversation", None)
-        extra_body.pop("store", None)
-        payloads.pop("previous_response_id", None)
-        payloads.pop("conversation", None)
-        payloads["store"] = False
-
-        async with chat_request(
-            self,
-            "OpenAI Responses",
-            extra_body.get("model") or payloads.get("model") or self.get_model(),
-            lambda: self.client.responses.create(
-                **payloads,
-                stream=True,
-                extra_body=extra_body,
-                extra_headers=build_conversation_headers(conversation_id),
-            ),
-            streaming=True,
+        extra_body, auto_cache_fields = self._prepare_responses_extra_body(
+            payloads,
+            tools,
             conversation_id=conversation_id,
-            max_attempts=request_max_retries,
+            persona_id=persona_id,
+        )
+
+        async with self._open_responses_request(
+            payloads,
+            extra_body,
+            stream=True,
+            conversation_id=conversation_id,
+            request_max_retries=request_max_retries,
+            auto_prompt_cache_fields=auto_cache_fields,
         ) as (stream, request):
             response_id: str | None = None
             async for event in stream:
+                request.mark_first_chunk()
                 event_type = self._field(event, "type", "")
                 event_response = self._field(event, "response")
                 if event_response is not None:
@@ -464,7 +556,8 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
                 }:
                     delta = self._field(event, "delta", "")
                     if delta:
-                        request.mark_first_token()
+                        if str(delta).strip():
+                            request.mark_first_token()
                         yield LLMResponse(
                             "assistant",
                             result_chain=MessageChain(chain=[Comp.Plain(str(delta))]),
@@ -479,7 +572,6 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
                 }:
                     delta = self._field(event, "delta", "")
                     if delta:
-                        request.mark_first_token()
                         yield LLMResponse(
                             "assistant",
                             reasoning_content=str(delta),
@@ -504,7 +596,8 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
                 raise EmptyModelOutputError(
                     f"Responses stream ended without a terminal event. response_id={response_id}"
                 )
-        yield await self._parse_response(event_response, tools)
+            final_response = await self._parse_response(event_response, tools)
+        yield final_response
 
     def _extract_response_usage(self, response: Response) -> TokenUsage | None:
         """Normalize an upstream Responses API usage report.
@@ -519,11 +612,14 @@ class ProviderOpenAIResponses(ProviderOpenAIOfficial):
         if usage is None:
             return None
         input_details = self._field(usage, "input_tokens_details")
-        cached = self._field(input_details, "cached_tokens", 0) or 0
-        return TokenUsage(
-            input_other=(self._field(usage, "input_tokens", 0) or 0) - cached,
-            input_cached=cached,
-            output=self._field(usage, "output_tokens", 0) or 0,
+        cached = self._field(input_details, "cached_tokens")
+        if cached is None:
+            cached = self._field(usage, "prompt_cache_hit_tokens")
+        return TokenUsage.from_report(
+            input_tokens=self._field(usage, "input_tokens"),
+            cached=cached,
+            output_tokens=self._field(usage, "output_tokens"),
+            total=self._field(usage, "total_tokens"),
         )
 
     async def _parse_response(

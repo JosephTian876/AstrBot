@@ -299,7 +299,8 @@ async def retrieve_knowledge_base(
     _auth: AuthContext = Depends(require_kb_scope),
     service: KnowledgeBaseService = Depends(get_service),
 ):
-    body = payload.model_dump(exclude_none=True)
+    # Only the legacy multi-base route takes its selection from the body.
+    body = payload.model_dump(exclude_none=True, exclude={"kb_names", "kb_id"})
     return await _run(
         lambda: service.retrieve({"kb_id": kb_id, **body}),
         prefix="检索失败",

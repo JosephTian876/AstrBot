@@ -105,6 +105,20 @@ class ChatRequestStat(SQLModel, table=True):
     token_output: int | None = None
     duration: float
     time_to_first_token: float | None = None
+    time_to_first_chunk: float | None = None
+    request_id: str | None = None
+    attempt_id: str | None = None
+    usage_source: str | None = None
+    token_input_reported: int | None = None
+    token_output_reported: int | None = None
+    token_output_estimated: int | None = None
+    token_total_reported: int | None = None
+    token_cache_creation: int | None = None
+    candidate_tools: int | None = None
+    sent_tools: int | None = None
+    wire_profile: dict | None = Field(
+        default=None, sa_column=Column(JSON(none_as_null=True), nullable=True)
+    )
 
 
 @dataclass(frozen=True, slots=True)

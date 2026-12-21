@@ -1,7 +1,9 @@
 import asyncio
+import inspect
 import math
 import random
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 
 import astrbot.core.message.components as Comp
 from astrbot.core import logger
@@ -9,6 +11,7 @@ from astrbot.core.message.components import BaseMessageComponent, ComponentType
 from astrbot.core.message.message_event_result import MessageChain, ResultContentType
 from astrbot.core.platform.astr_message_event import (
     AstrMessageEvent,
+    MessageDeliveryError,
     streaming_response_event,
 )
 from astrbot.core.star.star_handler import EventType
@@ -238,23 +241,19 @@ class RespondStage(Stage):
             )
             return
 
-        logger.info(
-            f"Prepare to send - {event.get_sender_name()}/{event.get_sender_id()}: {event._outline_chain(result.chain)}",
-            extra={"category": "user_chat"},
-        )
         if result.result_content_type == ResultContentType.STREAMING_RESULT:
             if result.async_stream is None:
                 logger.warning("async_stream is empty; skipping delivery.")
                 return
-            # 流式结果直接交付平台适配器处理
-            realtime_segmenting = (
-                self.config.get("provider_settings", {}).get(
-                    "unsupported_streaming_strategy",
-                    "realtime_segmenting",
-                )
-                == "realtime_segmenting"
+            # 流式结果直接交付平台适配器处理：
+            # - "realtime_segmenting": 启用适配器标点分段发送（use_fallback=True）
+            # - "buffer_on_adapter": 核心保持流式供插件增量接管，非流式适配器整轮缓冲发送（use_fallback=False）
+            streaming_strategy = self.config.get("provider_settings", {}).get(
+                "unsupported_streaming_strategy",
+                "realtime_segmenting",
             )
-            logger.info(f"Applying streaming output ({event.get_platform_id()}).")
+            realtime_segmenting = streaming_strategy == "realtime_segmenting"
+            logger.debug("Delivering stream (trace=%s)", event.trace.trace_id)
             stream = result.async_stream
             stream_outline: list[str] = []
             outline_bytes = 0
@@ -296,11 +295,29 @@ class RespondStage(Stage):
                     yield chain
 
             # Adapter chunks and protocol closing frames share one final trace.
+            traced = traced_stream()
             stream_token = streaming_response_event.set(event)
             try:
-                await event.send_streaming(traced_stream(), realtime_segmenting)
+                async with aclosing(traced):
+                    await event.send_streaming(traced, realtime_segmenting)
+            except MessageDeliveryError as exc:
+                # A failed platform acknowledgement must not replay the model
+                # response. Producer errors and cancellation still propagate.
+                event.response_handled = True
+                event.stop_event()
+                logger.warning(
+                    "Unconfirmed stream delivery (trace=%s, error=%s)",
+                    event.trace.trace_id,
+                    type(exc.__cause__).__name__,
+                )
+                return
             finally:
                 streaming_response_event.reset(stream_token)
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    close_result = aclose()
+                    if inspect.isawaitable(close_result):
+                        await close_result
             outline = "".join(stream_outline)
             if outline.strip():
                 event.trace.record(
@@ -326,7 +343,7 @@ class RespondStage(Stage):
                     logger.info("The message is empty; skipping the respond stage.")
                     return
             except Exception as e:
-                logger.warning(f"Empty-content validation failed: {e}")
+                logger.warning("Empty-content validation failed (%s)", type(e).__name__)
 
             # 将 Plain 为空的消息段移除
             result.chain = [
@@ -342,6 +359,22 @@ class RespondStage(Stage):
             # Record 需要强制单独发送
             need_separately = {ComponentType.Record}
             sent_any = False
+
+            async def deliver(chain: MessageChain) -> bool:
+                # A missing acknowledgement cannot establish non-delivery.
+                event.response_handled = True
+                try:
+                    await event.send(chain)
+                except Exception as exc:
+                    logger.warning(
+                        "Unconfirmed delivery (trace=%s, components=%d, error=%s)",
+                        event.trace.trace_id,
+                        len(chain.chain),
+                        type(exc).__name__,
+                    )
+                    return False
+                return True
+
             if self.is_seg_reply_required(event):
                 header_comps = self._extract_comp(
                     result.chain,
@@ -350,40 +383,25 @@ class RespondStage(Stage):
                 )
                 if not result.chain or len(result.chain) == 0:
                     # may fix #2670
-                    logger.warning(
-                        "The effective message chain is empty; skipping the respond "
-                        f"stage. header_chain: {header_comps}, "
-                        f"actual_chain: {result.chain}",
-                    )
+                    logger.warning("Skipping a reply containing only headers")
                     return
                 for comp in result.chain:
                     i = await self._calc_comp_interval(comp)
                     await asyncio.sleep(i)
                     if event.is_stopped() and event.get_extra("agent_stop_requested"):
                         return
-                    try:
-                        if comp.type in need_separately:
-                            await event.send(result.derive([comp]))
-                        else:
-                            await event.send(result.derive([*header_comps, comp]))
-                            header_comps.clear()
-                        sent_any = True
-                    except Exception as e:
-                        logger.error(
-                            "Failed to send the message chain: "
-                            f"chain = {MessageChain([comp])}, error = {e}",
-                            exc_info=True,
-                        )
+                    if comp.type in need_separately:
+                        sent_any |= await deliver(result.derive([comp]))
+                    else:
+                        sent_any |= await deliver(result.derive([*header_comps, comp]))
+                        header_comps.clear()
             else:
                 if all(
                     comp.type in {ComponentType.Reply, ComponentType.At}
                     for comp in result.chain
                 ):
                     # may fix #2670
-                    logger.warning(
-                        "The message chain contains only Reply and At segments; "
-                        f"skipping the respond stage. chain: {result.chain}",
-                    )
+                    logger.warning("Skipping a reply containing only headers")
                     return
                 sep_comps = self._extract_comp(
                     result.chain,
@@ -391,27 +409,9 @@ class RespondStage(Stage):
                     modify_raw_chain=True,
                 )
                 for comp in sep_comps:
-                    chain = result.derive([comp])
-                    try:
-                        await event.send(chain)
-                        sent_any = True
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to send the message chain: chain = {chain}, "
-                            f"error = {e}",
-                            exc_info=True,
-                        )
-                chain = result.derive(result.chain)
-                if result.chain and len(result.chain) > 0:
-                    try:
-                        await event.send(chain)
-                        sent_any = True
-                    except Exception as e:
-                        logger.error(
-                            f"Failed to send the message chain: chain = {chain}, "
-                            f"error = {e}",
-                            exc_info=True,
-                        )
+                    sent_any |= await deliver(result.derive([comp]))
+                if result.chain:
+                    sent_any |= await deliver(result.derive(result.chain))
 
             if sent_any and await call_event_hook(
                 event, EventType.OnAfterMessageSentEvent

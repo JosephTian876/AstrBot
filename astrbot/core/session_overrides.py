@@ -1,6 +1,7 @@
 """Shared session overrides used by commands, configuration and the dashboard."""
 
 import asyncio
+from collections.abc import Callable
 from copy import deepcopy
 from typing import Any
 
@@ -8,6 +9,7 @@ from astrbot.core import sp
 from astrbot.core.config_bindings import BINDING_KEY
 
 OVERRIDE_KEY = "config_overrides"
+PERSONA_PATHS = ("agent.config.persona.persona_id", "agent.config.persona_id")
 PROVIDER_PATHS = {
     "chat_completion": "agent.config.model.provider_id",
     "speech_to_text": "provider_stt_settings.provider_id",
@@ -20,8 +22,7 @@ OVERRIDE_TYPES = {
     "provider_stt_settings.enable": bool,
     "provider_tts_settings.enable": bool,
     **dict.fromkeys(PROVIDER_PATHS.values(), str),
-    "agent.config.persona.persona_id": str,
-    "agent.config.persona_id": str,
+    **dict.fromkeys(PERSONA_PATHS, str),
     "plugin_set": list,
     "disabled_plugins": list,
     "kb_names": list,
@@ -30,6 +31,11 @@ OVERRIDE_TYPES = {
     "platform_settings.locale": str,
 }
 _locks = [asyncio.Lock() for _ in range(64)]
+
+
+def persona_path(runtime: str) -> str:
+    """Return the persona setting read by the selected runtime."""
+    return PERSONA_PATHS[0] if runtime == "astrbot" else PERSONA_PATHS[1]
 
 
 def apply_overrides(config: dict, overrides: dict) -> dict:
@@ -74,6 +80,7 @@ async def update_overrides(
     profile_id: str | None = None,
     update_profile: bool = False,
     clear_overrides: bool = False,
+    validate_binding: Callable[[dict], None] | None = None,
 ) -> dict:
     """Atomically patch explicit overrides, using None to restore inheritance.
 
@@ -83,6 +90,7 @@ async def update_overrides(
         profile_id: Explicit base profile, or None to follow routing.
         update_profile: Whether to also update the base profile selection.
         clear_overrides: Whether to remove all existing overrides before patching.
+        validate_binding: Optional precondition checked under the session lock.
 
     Returns:
         The persisted overrides after applying the patch.
@@ -104,6 +112,9 @@ async def update_overrides(
             raise ValueError("Retrieval count must be between 1 and 1000")
     async with _locks[hash(umo) % len(_locks)]:
         binding = await sp.session_get(umo, BINDING_KEY, {}) or {}
+        if validate_binding is not None:
+            validate_binding(binding)
+        binding = dict(binding)
         binding.setdefault("profile_id", None)
         if update_profile:
             binding["profile_id"] = profile_id

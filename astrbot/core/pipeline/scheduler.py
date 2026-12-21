@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
+from time import monotonic
 from typing import cast
 
 from astrbot.core import logger
@@ -79,7 +80,15 @@ class PipelineScheduler:
             else:
                 # 如果返回的是普通协程(不含yield的async函数), 则不进入下一层(基线条件)
                 # 简单地等待它执行完成, 然后继续执行下一个阶段
+                started = monotonic()
                 await coroutine
+                elapsed = monotonic() - started
+                if elapsed >= 1:
+                    logger.info(
+                        "Slow pipeline stage (stage=%s elapsed_ms=%.0f)",
+                        type(stage).__name__,
+                        elapsed * 1000,
+                    )
 
                 if event.is_stopped():
                     logger.debug(

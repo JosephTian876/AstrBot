@@ -59,6 +59,11 @@ class FaissVecDB(BaseVecDB):
 
         vector = await self.embedding_provider.get_embedding(content)
         vector = np.array(vector, dtype=np.float32)
+        if (
+            vector.shape != (self.embedding_storage.dimension,)
+            or not np.isfinite(vector).all()
+        ):
+            raise ValueError("Invalid embedding vector")
 
         async with self.io_lock:
             # 使用 DocumentStorage 的方法插入文档
@@ -67,7 +72,11 @@ class FaissVecDB(BaseVecDB):
             )
 
             # 插入向量到 FAISS
-            await self.embedding_storage.insert(vector, int_id)
+            try:
+                await self.embedding_storage.insert(vector, int_id)
+            except (Exception, asyncio.CancelledError):
+                await self._rollback_partial_insert([str_id], [int_id])
+                raise
             return int_id
 
     async def insert_batch(
@@ -186,6 +195,11 @@ class FaissVecDB(BaseVecDB):
                 ),
                 details={"actual_ndim": int(vectors_array.ndim)},
             )
+        if not np.isfinite(vectors_array).all():
+            raise KnowledgeBaseUploadError(
+                stage="embedding",
+                user_message="The embedding provider returned a non-finite value.",
+            )
         if vectors_array.shape[1] != self.embedding_storage.dimension:
             raise KnowledgeBaseUploadError(
                 stage="embedding",
@@ -223,7 +237,7 @@ class FaissVecDB(BaseVecDB):
                         },
                     )
                 await self.embedding_storage.insert_batch(vectors_array, int_ids)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 await self._rollback_partial_insert(ids=ids, int_ids=int_ids)
                 raise
             return int_ids
@@ -235,6 +249,7 @@ class FaissVecDB(BaseVecDB):
         fetch_k: int = 20,
         rerank: bool = False,
         metadata_filters: dict | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ) -> list[Result]:
         """搜索最相似的文档。
 
@@ -244,12 +259,28 @@ class FaissVecDB(BaseVecDB):
             fetch_k (int): 在根据 metadata 过滤前从 FAISS 中获取的数量
             rerank (bool): 是否使用重排序。这需要在实例化时提供 rerank_provider, 如果未提供并且 rerank 为 True, 不会抛出异常。
             metadata_filters (dict): 元数据过滤器
+            embedding_provider (EmbeddingProvider): 用于编码查询的 embedding provider。
+                默认使用实例化时缓存的 provider；调用方可以传入按 ID 重新解析的
+                当前实例，避免 provider 热重载后仍使用已终止的旧实例。
 
         Returns:
             List[Result]: 查询结果
 
         """
-        embedding = await self.embedding_provider.get_embedding(query)
+        provider = embedding_provider or self.embedding_provider
+        if provider is not self.embedding_provider:
+            # A hot reload may also have changed the model behind a stable ID.
+            # Equal dimensionality does not make the old vectors comparable.
+            indexed = (
+                getattr(self.embedding_provider, "model", None)
+                or self.embedding_provider.get_model()
+            )
+            current = getattr(provider, "model", None) or provider.get_model()
+            if indexed and current and indexed != current:
+                raise ValueError(
+                    "Embedding model changed. Rebuild the index before searching."
+                )
+        embedding = await provider.get_embedding(query)
         scores, indices = await self.embedding_storage.search(
             vector=np.array(embedding).astype("float32"),
             k=fetch_k if metadata_filters else k,
@@ -318,7 +349,8 @@ class FaissVecDB(BaseVecDB):
                 await self.embedding_storage.delete(int_ids)
             except Exception as exc:
                 logger.warning(
-                    f"Failed to roll back FAISS vectors for partial insert: {exc}",
+                    "Vector rollback failed (%s)",
+                    type(exc).__name__,
                 )
 
         for doc_id in ids:
@@ -326,7 +358,8 @@ class FaissVecDB(BaseVecDB):
                 await self.document_storage.delete_document_by_doc_id(doc_id)
             except Exception as exc:
                 logger.warning(
-                    f"Failed to roll back document storage entry {doc_id}: {exc}",
+                    "Document rollback failed (%s)",
+                    type(exc).__name__,
                 )
 
     async def delete(self, doc_id: str) -> None:
@@ -338,9 +371,8 @@ class FaissVecDB(BaseVecDB):
             if int_id is None:
                 return
 
-            # 使用 DocumentStorage 的删除方法
-            await self.document_storage.delete_document_by_doc_id(doc_id)
-            await self.embedding_storage.delete([int_id])
+            async with self.embedding_storage.removing([int_id]):
+                await self.document_storage.delete_document_by_doc_id(doc_id)
 
     async def close(self) -> None:
         await self.document_storage.close()
@@ -366,7 +398,7 @@ class FaissVecDB(BaseVecDB):
                 limit=None,
             )
             doc_ids: list[int] = [doc["id"] for doc in docs]
-            await self.embedding_storage.delete(doc_ids)
-            await self.document_storage.delete_documents(
-                metadata_filters=metadata_filters
-            )
+            async with self.embedding_storage.removing(doc_ids):
+                await self.document_storage.delete_documents(
+                    metadata_filters=metadata_filters
+                )

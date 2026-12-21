@@ -6,6 +6,55 @@
 
 from typing import Any
 
+from astrbot.core.desktop_runtime import is_desktop_managed_backend
+
+# Fields added or given updated option labels/hints after the pinned v4.30.4
+# Desktop WebUI bundle (D:\AstrBot\webui). Because AstrBot Desktop enforces an
+# executable-pinned SHA-256 over runtime-manifest.json and webui/index.html,
+# desktop-managed mode preserves literal descriptions/hints/labels from
+# default.py for these keys so the stock v4.30.4 WebUI renders crisp text
+# instead of raw i18n keys or truncated 2-item label arrays.
+_DESKTOP_LITERAL_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        "ai_group.knowledgebase.kb_auto_timeout_seconds.description",
+        "ai_group.knowledgebase.kb_auto_timeout_seconds.hint",
+        "ai_group.others.agent.config.misc.tool_schema_mode.hint",
+        "ai_group.others.agent.config.misc.tool_schema_mode.labels",
+        "ai_group.others.provider_settings.unsupported_streaming_strategy.hint",
+        "ai_group.others.provider_settings.unsupported_streaming_strategy.labels",
+        "ai_group.others.provider_settings.image_compress_options.max_size.hint",
+        "ai_group.others.provider_settings.model_image_max_bytes_kb.description",
+        "ai_group.others.provider_settings.model_image_max_bytes_kb.hint",
+        "access_group.whitelist.platform_settings.id_whitelist_log.hint",
+        "system_group.system.backup_dir.description",
+        "system_group.system.backup_dir.hint",
+        "provider_group.provider.gm_explicit_cache_enabled.description",
+        "provider_group.provider.gm_explicit_cache_enabled.hint",
+        "provider_group.provider.gm_explicit_cache_enabled.labels",
+        "provider_group.provider.gm_explicit_cache_ttl.description",
+        "provider_group.provider.gm_explicit_cache_ttl.hint",
+        "provider_group.provider.gm_explicit_cache_history_enabled.description",
+        "provider_group.provider.gm_explicit_cache_history_enabled.hint",
+        "provider_group.provider.gm_explicit_cache_history_step_tokens.description",
+        "provider_group.provider.gm_explicit_cache_history_step_tokens.hint",
+        "provider_group.provider.gm_native_tool_images.description",
+        "provider_group.provider.gm_native_tool_images.hint",
+        "provider_group.provider.gm_native_tool_images.labels",
+        "provider_group.provider.gm_media_resolution.description",
+        "provider_group.provider.gm_media_resolution.hint",
+        "provider_group.provider.gm_media_resolution.labels",
+        "provider_group.provider.enable_prompt_cache_key.description",
+        "provider_group.provider.enable_prompt_cache_key.hint",
+        "provider_group.provider.enable_prompt_cache_key.labels",
+        "provider_group.provider.prompt_cache_retention.description",
+        "provider_group.provider.prompt_cache_retention.hint",
+        "provider_group.provider.prompt_cache_retention.labels",
+        "provider_group.provider.anthropic_cache_ttl.description",
+        "provider_group.provider.anthropic_cache_ttl.hint",
+        "provider_group.provider.anthropic_cache_ttl.labels",
+    }
+)
+
 
 class ConfigMetadataI18n:
     """配置元数据国际化转换器"""
@@ -41,6 +90,7 @@ class ConfigMetadataI18n:
             使用国际化键的配置元数据字典
         """
         result = {}
+        preserve_desktop_literals = is_desktop_managed_backend()
 
         def convert_items(
             group: str, section: str, items: dict[str, Any], prefix: str = ""
@@ -61,20 +111,22 @@ class ConfigMetadataI18n:
                     if key not in {"description", "hint", "labels", "subtitles", "name"}
                 }
 
-                if "description" in field_data:
-                    field_result["description"] = (
-                        f"{group}.{section}.{field_path}.description"
-                    )
-                if "hint" in field_data:
-                    field_result["hint"] = f"{group}.{section}.{field_path}.hint"
-                if "labels" in field_data:
-                    field_result["labels"] = f"{group}.{section}.{field_path}.labels"
-                if "subtitles" in field_data:
-                    field_result["subtitles"] = (
-                        f"{group}.{section}.{field_path}.subtitles"
-                    )
-                if "name" in field_data:
-                    field_result["name"] = f"{group}.{section}.{field_path}.name"
+                for attr in ("description", "hint", "labels", "subtitles", "name"):
+                    if attr not in field_data:
+                        continue
+                    i18n_key = f"{group}.{section}.{field_path}.{attr}"
+                    if (
+                        preserve_desktop_literals
+                        and i18n_key in _DESKTOP_LITERAL_METADATA_KEYS
+                    ):
+                        raw_value = field_data[attr]
+                        field_result[attr] = (
+                            list(raw_value)
+                            if isinstance(raw_value, list)
+                            else raw_value
+                        )
+                    else:
+                        field_result[attr] = i18n_key
 
                 if "items" in field_data and isinstance(field_data["items"], dict):
                     field_result["items"] = convert_items(

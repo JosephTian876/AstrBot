@@ -1,39 +1,54 @@
 import asyncio
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from time import monotonic
 
 from astrbot.core import logger
 from astrbot.core.config.astrbot_config import RateLimitStrategy
+from astrbot.core.message.components import Poke
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
+from astrbot.core.platform.message_type import MessageType
+from astrbot.core.star.filter.event_message_type import EventMessageTypeFilter
+from astrbot.core.star.filter.permission import PermissionTypeFilter
+from astrbot.core.star.filter.platform_adapter_type import PlatformAdapterTypeFilter
+from astrbot.core.utils import session_waiter
 
 from ..context import PipelineContext
 from ..stage import Stage, register_stage
 
+_PASSIVE_HANDLER_FILTERS = (
+    EventMessageTypeFilter,
+    PlatformAdapterTypeFilter,
+    PermissionTypeFilter,
+)
+
 
 @register_stage
 class RateLimitStage(Stage):
-    """检查是否需要限制消息发送的限流器。
+    """Per-session sliding-window rate limiter with idle-session reclamation.
 
-    使用 Fixed Window 算法。
-    如果触发限流，将 stall 流水线，直到下一个时间窗口来临时自动唤醒。
+    Passive, unaddressed group messages (messages that did not wake the bot or
+    trigger any targeted command/regex/custom/interaction handler) and
+    non-interactive blank OneBot v11 notices bypass rate limiting so busy group
+    chatter does not starve bot-directed requests.
     """
 
     def __init__(self) -> None:
-        # 存储每个会话的请求时间队列
+        # Per-session request timestamps in monotonic seconds.
         self.event_timestamps: defaultdict[str, deque[float]] = defaultdict(deque)
-        # 为每个会话设置一个锁，避免并发冲突
+        # Per-session lock preventing concurrent timestamp mutation.
         self.locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._in_flight: Counter[str] = Counter()
         self._next_cleanup: float | None = None
-        # 限流参数
+        # Rate-limit parameters.
         self.rate_limit_count: int = 0
         self.rate_limit_time: timedelta = timedelta(0)
+        self.rl_strategy: str = RateLimitStrategy.STALL.value
 
     async def initialize(self, ctx: PipelineContext) -> None:
-        """初始化限流器，根据配置设置限流参数。"""
+        """Initialize rate-limit parameters from platform settings."""
         self.rate_limit_count = ctx.astrbot_config["platform_settings"]["rate_limit"][
             "count"
         ]
@@ -76,23 +91,22 @@ class RateLimitStage(Stage):
         self,
         event: AstrMessageEvent,
     ) -> None:
-        """检查并处理限流逻辑。如果触发限流，流水线会 stall 并在窗口期后自动恢复。
+        """Enforce rate limiting on actionable events.
 
         Args:
-            event (AstrMessageEvent): 当前消息事件。
-            ctx (PipelineContext): 流水线上下文。
-
-        Returns:
-            MessageEventResult: 继续或停止事件处理的结果。
-
+            event: Incoming message event after waking and access-control checks.
         """
-        if self.rate_limit_count <= 0:
+        if self.rate_limit_count <= 0 or self.rate_limit_time <= timedelta(0):
+            return
+
+        if self._is_non_interactive_blank_notice(
+            event
+        ) or self._is_passive_group_observation(event):
             return
 
         umo = event.unified_msg_origin
 
         async with self._session_window(umo) as timestamps:
-            # 检查并处理限流，可能需要多次检查直到满足条件
             while True:
                 now = monotonic()
                 self._remove_expired_timestamps(timestamps, now)
@@ -120,6 +134,145 @@ class RateLimitStage(Stage):
                             f"resets in {stall_duration:.2f} seconds.",
                         )
                         return event.stop_event()
+                    case _:
+                        logger.warning(
+                            f"Unknown rate-limit strategy {self.rl_strategy!r} for "
+                            f"session {umo}; allowing request through.",
+                        )
+                        return
+
+    @staticmethod
+    def _is_non_interactive_blank_notice(event: AstrMessageEvent) -> bool:
+        """Return whether an event is a non-interactive blank OneBot v11 notice."""
+        # Exempt non-interactive blank OneBot v11 notice events (e.g.
+        # input_status, emoji reaction notices, recall notices) from consuming
+        # chat rate-limit quota while keeping pokes, media, text, and commands
+        # rate-limited normally.
+        message_obj = getattr(event, "message_obj", None)
+        raw_message = getattr(message_obj, "raw_message", None)
+        return (
+            isinstance(raw_message, Mapping)
+            and raw_message.get("post_type") == "notice"
+            and raw_message.get("sub_type") != "poke"
+            and not (getattr(event, "message_str", "") or "").strip()
+            and not getattr(message_obj, "message", None)
+            and not (
+                callable(getattr(event, "get_extra", None))
+                and event.get_extra("_consumed_wake_prefix")
+            )
+            and not (
+                callable(getattr(event, "is_button_interaction", None))
+                and event.is_button_interaction()
+            )
+            and not (
+                callable(getattr(event, "get_ui_interaction", None))
+                and event.get_ui_interaction() is not None
+            )
+        )
+
+    @staticmethod
+    def _is_group_message(event: AstrMessageEvent) -> bool:
+        """Return whether the event belongs to a group chat."""
+        get_message_type = getattr(event, "get_message_type", None)
+        if callable(get_message_type):
+            return get_message_type() == MessageType.GROUP_MESSAGE
+        message_obj = getattr(event, "message_obj", None)
+        return getattr(message_obj, "type", None) == MessageType.GROUP_MESSAGE
+
+    @staticmethod
+    def _is_bot_targeted_poke(event: AstrMessageEvent) -> bool:
+        """Return whether a group event is a poke directed at the bot itself."""
+        get_self_id = getattr(event, "get_self_id", None)
+        self_id = str(get_self_id()).strip() if callable(get_self_id) else ""
+
+        get_messages = getattr(event, "get_messages", None)
+        messages = get_messages() if callable(get_messages) else None
+        if messages:
+            for component in messages:
+                if isinstance(component, Poke):
+                    target = component.target_id()
+                    if not self_id or target is None or target == self_id:
+                        return True
+
+        message_obj = getattr(event, "message_obj", None)
+        raw_message = getattr(message_obj, "raw_message", None)
+        if (
+            isinstance(raw_message, Mapping)
+            and raw_message.get("post_type") == "notice"
+            and raw_message.get("sub_type") == "poke"
+        ):
+            raw_target = raw_message.get("target_id")
+            target = str(raw_target).strip() if raw_target is not None else ""
+            if not self_id or not target or target == self_id:
+                return True
+        return False
+
+    @staticmethod
+    def _has_targeted_handler(event: AstrMessageEvent) -> bool:
+        """Return whether WakingCheckStage activated any targeted (non-observer) handler."""
+        get_extra = getattr(event, "get_extra", None)
+        if not callable(get_extra):
+            return False
+        if get_extra("handlers_parsed_params"):
+            return True
+        activated_handlers = get_extra("activated_handlers")
+        if not activated_handlers:
+            return False
+        for handler in activated_handlers:
+            event_filters = getattr(handler, "event_filters", None) or ()
+            if any(
+                not isinstance(event_filter, _PASSIVE_HANDLER_FILTERS)
+                for event_filter in event_filters
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _has_active_session_waiter(event: AstrMessageEvent) -> bool:
+        """Return whether an active SessionWaiter is awaiting this event."""
+        if not session_waiter.USER_SESSIONS:
+            return False
+        for session_filter in tuple(session_waiter.FILTERS):
+            session = session_waiter.USER_SESSIONS.get(session_filter.filter(event))
+            if session and not session.session_controller.future.done():
+                return True
+        return False
+
+    def _is_passive_group_observation(self, event: AstrMessageEvent) -> bool:
+        """Return whether a group event is passive chatter rather than a bot trigger."""
+        if not self._is_group_message(event):
+            return False
+
+        # Minimal test stubs that omit waking state remain rate-limited by default.
+        if getattr(event, "is_at_or_wake_command", None) is not False:
+            return False
+
+        get_extra = getattr(event, "get_extra", None)
+        if callable(get_extra) and get_extra("_consumed_wake_prefix"):
+            return False
+
+        if (
+            callable(getattr(event, "is_button_interaction", None))
+            and event.is_button_interaction()
+        ):
+            return False
+
+        if (
+            callable(getattr(event, "get_ui_interaction", None))
+            and event.get_ui_interaction() is not None
+        ):
+            return False
+
+        if self._is_bot_targeted_poke(event):
+            return False
+
+        if self._has_targeted_handler(event):
+            return False
+
+        if self._has_active_session_waiter(event):
+            return False
+
+        return True
 
     def _remove_expired_timestamps(
         self,

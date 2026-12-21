@@ -10,7 +10,6 @@ from starlette.middleware.gzip import GZipMiddleware
 from astrbot.core import DEMO_MODE, LogBroker
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot.core.db import BaseDatabase
-from astrbot.core.log import LogManager
 from astrbot.dashboard.responses import ApiError, error
 from astrbot.dashboard.services.agent_config_service import AgentConfigService
 from astrbot.dashboard.services.api_key_service import ApiKeyService
@@ -190,10 +189,8 @@ def create_dashboard_asgi_app(
 
     @app.exception_handler(Exception)
     async def catch_all_handler(_request: Request, exc: Exception):
-        LogManager.GetLogger("astrbot.dashboard").error(
-            "Unhandled exception in dashboard API",
-            exc_info=exc,
-        )
+        # ServerErrorMiddleware re-raises after sending this response. The
+        # transport boundary records one sanitized failure for the request.
         return JSONResponse(
             error("Internal server error"),
             status_code=500,

@@ -5,7 +5,7 @@ from astrbot.core.db import BaseDatabase
 from astrbot.core.db.po import Persona, PersonaFolder, Personality
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.sentinels import NOT_GIVEN
-from astrbot.core.session_overrides import get_overrides
+from astrbot.core.session_overrides import get_overrides, persona_path
 
 SYSTEM_DEFAULT_PERSONA_ID = "default"
 """Reserved persona id for the built-in system default persona.
@@ -116,7 +116,7 @@ class PersonaManager:
             runner_config.get("persona", {}).get(
                 "persona_id", SYSTEM_DEFAULT_PERSONA_ID
             )
-            if agent_runner.get("runtime") == "astrbot"
+            if agent_runner.get("runtime", "astrbot") == "astrbot"
             else runner_config.get("persona_id", SYSTEM_DEFAULT_PERSONA_ID)
         )
         return self.get_persona_v3_by_id(default_persona_id) or DEFAULT_PERSONALITY
@@ -165,8 +165,7 @@ class PersonaManager:
             None,
         )
         is_implicit_system_default = (
-            "agent.config.persona.persona_id" not in overrides
-            and "agent.config.persona_id" not in overrides
+            persona_path(agent_runner.get("runtime", "astrbot")) not in overrides
             and persona_id == SYSTEM_DEFAULT_PERSONA_ID
         )
         logger.debug(

@@ -11,6 +11,7 @@ from astrbot.core import logger
 from astrbot.core.core_lifecycle import AstrBotCoreLifecycle
 from astrbot.core.db import BaseDatabase
 from astrbot.core.platform.message_session import MessageSesion
+from astrbot.core.platform.platform import PlatformUnavailableError
 from astrbot.core.platform.sources.webchat.message_parts_helper import (
     build_message_chain_from_payload,
     strip_message_parts_path_fields,
@@ -697,14 +698,27 @@ class OpenApiService:
 
         try:
             message_chain = await self.build_message_chain_from_payload(message_payload)
-            await platform_inst.send_by_session(session, message_chain)
         except OpenApiServiceError:
             raise
         except ValueError as exc:
             raise OpenApiServiceError(str(exc)) from exc
         except Exception as exc:
-            logger.error(f"Open API send_message failed: {exc}", exc_info=True)
-            raise OpenApiServiceError(f"Failed to send message: {exc}") from exc
+            logger.error(
+                "Open API message preparation failed (%s).", type(exc).__name__
+            )
+            raise OpenApiServiceError("Failed to prepare message.") from exc
+        try:
+            await platform_inst.send_by_session(session, message_chain)
+        except PlatformUnavailableError as exc:
+            logger.warning("Open API send skipped: platform route unavailable.")
+            raise OpenApiServiceError(
+                "Platform unavailable. Check the connection and account selection."
+            ) from exc
+        except Exception as exc:
+            logger.error("Open API delivery unconfirmed (%s).", type(exc).__name__)
+            raise OpenApiServiceError(
+                "Delivery unconfirmed. Check receipts before sending again."
+            ) from exc
 
     def get_bots(self) -> dict:
         bot_ids = []

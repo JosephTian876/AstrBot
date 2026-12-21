@@ -5,6 +5,7 @@ import base64
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, nullcontext
 from pathlib import Path
 
 from astrbot import logger
@@ -32,99 +33,103 @@ async def stream_speech(
     Yields:
         Text when no TTS provider is configured, otherwise audio chunks.
     """
-    if tts_provider is None:
-        async for chain in chains:
-            yield chain
-        return
-    support_stream = tts_provider.support_stream()
-    if support_stream:
-        logger.info("[Live Agent] Using streaming TTS")
-    else:
-        logger.info(
-            f"[Live Agent] Using sentence-based TTS ({tts_provider.meta().type})"
-        )
-
-    tts_start_time = time.time()
-    tts_first_frame_time = 0.0
-    first_chunk_received = False
-
-    text_queue: asyncio.Queue[str | None] = asyncio.Queue()
-    # audio_queue stored bytes or (text, bytes)
-    audio_queue: asyncio.Queue[bytes | tuple[str, bytes] | None] = asyncio.Queue()
-
-    feeder_task = asyncio.create_task(feed_text(chains, text_queue))
-
-    if support_stream:
-        tts_task = asyncio.create_task(
-            _safe_tts_stream_wrapper(tts_provider, text_queue, audio_queue)
-        )
-    else:
-        tts_task = asyncio.create_task(
-            _simulated_stream_tts(
-                tts_provider,
-                text_queue,
-                audio_queue,
+    owner = (
+        aclosing(chains) if callable(getattr(chains, "aclose", None)) else nullcontext()
+    )
+    async with owner:
+        if tts_provider is None:
+            async for chain in chains:
+                yield chain
+            return
+        support_stream = tts_provider.support_stream()
+        if support_stream:
+            logger.info("[Live Agent] Using streaming TTS")
+        else:
+            logger.info(
+                f"[Live Agent] Using sentence-based TTS ({tts_provider.meta().type})"
             )
-        )
 
-    try:
-        while True:
-            queue_item = await audio_queue.get()
+        tts_start_time = time.time()
+        tts_first_frame_time = 0.0
+        first_chunk_received = False
 
-            if queue_item is None:
-                break
+        text_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        # audio_queue stored bytes or (text, bytes)
+        audio_queue: asyncio.Queue[bytes | tuple[str, bytes] | None] = asyncio.Queue()
 
-            text = None
-            if isinstance(queue_item, tuple):
-                text, audio_data = queue_item
-            else:
-                audio_data = queue_item
+        feeder_task = asyncio.create_task(feed_text(chains, text_queue))
 
-            if not first_chunk_received:
-                tts_first_frame_time = time.time() - tts_start_time
-                first_chunk_received = True
-
-            audio_b64 = base64.b64encode(audio_data).decode("utf-8")
-            comps: list[BaseMessageComponent] = [Plain(audio_b64)]
-            if text:
-                comps.append(Json(data={"text": text}))
-            chain = MessageChain(chain=comps, type="audio_chunk")
-            yield chain
-
-    except Exception as e:
-        logger.error(f"[Live Agent] Output failed: {e}", exc_info=True)
-    finally:
-        if not feeder_task.done():
-            feeder_task.cancel()
-        if not tts_task.done():
-            tts_task.cancel()
-
-        await asyncio.gather(feeder_task, tts_task, return_exceptions=True)
-
-    tts_end_time = time.time()
-
-    try:
-        astr_event = event
-        if astr_event.get_platform_name() == "webchat":
-            tts_duration = tts_end_time - tts_start_time
-            await astr_event.send(
-                MessageChain(
-                    type="tts_stats",
-                    chain=[
-                        Json(
-                            data={
-                                "tts_total_time": tts_duration,
-                                "tts_first_frame_time": tts_first_frame_time,
-                                "tts": tts_provider.meta().type,
-                                "chat_model": model_name
-                                or event.get_extra("_agent_chat_model", ""),
-                            }
-                        )
-                    ],
+        if support_stream:
+            tts_task = asyncio.create_task(
+                _safe_tts_stream_wrapper(tts_provider, text_queue, audio_queue)
+            )
+        else:
+            tts_task = asyncio.create_task(
+                _simulated_stream_tts(
+                    tts_provider,
+                    text_queue,
+                    audio_queue,
                 )
             )
-    except Exception as e:
-        logger.error(f"Failed to send TTS statistics: {e}")
+
+        try:
+            while True:
+                queue_item = await audio_queue.get()
+
+                if queue_item is None:
+                    break
+
+                text = None
+                if isinstance(queue_item, tuple):
+                    text, audio_data = queue_item
+                else:
+                    audio_data = queue_item
+
+                if not first_chunk_received:
+                    tts_first_frame_time = time.time() - tts_start_time
+                    first_chunk_received = True
+
+                audio_b64 = base64.b64encode(audio_data).decode("utf-8")
+                comps: list[BaseMessageComponent] = [Plain(audio_b64)]
+                if text:
+                    comps.append(Json(data={"text": text}))
+                chain = MessageChain(chain=comps, type="audio_chunk")
+                yield chain
+
+        except Exception as e:
+            logger.error(f"[Live Agent] Output failed: {e}", exc_info=True)
+        finally:
+            if not feeder_task.done():
+                feeder_task.cancel()
+            if not tts_task.done():
+                tts_task.cancel()
+
+            await asyncio.gather(feeder_task, tts_task, return_exceptions=True)
+
+        tts_end_time = time.time()
+
+        try:
+            astr_event = event
+            if astr_event.get_platform_name() == "webchat":
+                tts_duration = tts_end_time - tts_start_time
+                await astr_event.send(
+                    MessageChain(
+                        type="tts_stats",
+                        chain=[
+                            Json(
+                                data={
+                                    "tts_total_time": tts_duration,
+                                    "tts_first_frame_time": tts_first_frame_time,
+                                    "tts": tts_provider.meta().type,
+                                    "chat_model": model_name
+                                    or event.get_extra("_agent_chat_model", ""),
+                                }
+                            )
+                        ],
+                    )
+                )
+        except Exception as e:
+            logger.error(f"Failed to send TTS statistics: {e}")
 
 
 async def feed_text(
@@ -138,6 +143,7 @@ async def feed_text(
     """
     buffer = ""
     try:
+        # stream_speech owns the input and closes it after both workers exit.
         async for chain in chains:
             if chain is None:
                 continue
@@ -158,9 +164,6 @@ async def feed_text(
 
                         if len(temp_buffer) >= 10:
                             if temp_buffer.strip():
-                                logger.info(
-                                    f"[Live Agent Feeder] Sentence: {temp_buffer}"
-                                )
                                 await text_queue.put(temp_buffer)
                             temp_buffer = ""
 

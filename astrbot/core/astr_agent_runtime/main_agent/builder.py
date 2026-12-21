@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from astrbot.core import logger
+from astrbot.core.agent.deferred_tools import TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.agent_input import CollectedInput
 from astrbot.core.astr_agent_runtime.context import (
@@ -12,6 +13,10 @@ from astrbot.core.astr_agent_runtime.context import (
 from astrbot.core.astr_agent_runtime.history import ConversationHistoryObserver
 from astrbot.core.astr_agent_runtime.main_agent.providers import decoded_blocked
 from astrbot.core.astr_agent_runtime.runner import AgentRunner
+from astrbot.core.astr_agent_runtime.tools.cas_tools import (
+    InspectHistoryImageTool,
+    ReadToolOutputTool,
+)
 from astrbot.core.astr_agent_runtime.tools.cron_tools import FutureTaskTool
 from astrbot.core.astr_agent_runtime.tools.message_tools import (
     GetGroupMessageHistoryTool,
@@ -143,9 +148,24 @@ async def build_main_agent(
         plugin_skills=plugin_skills,
     )
 
+    agent_context = AstrAgentContext(
+        context=plugin_context,
+        event=event,
+        plugin_tools=plugin_tools,
+        plugin_skills=plugin_skills,
+        _runtime=runtime,
+    )
     # Add session context before capability instructions.
+    evidence = getattr(agent_context, "knowledge_evidence", None)
     await workspace.apply_workspace_instructions(event, req, plugin_context)
-    await knowledge_base.apply_knowledge_base(event, req, plugin_context, config)
+    kb_retrieved = await knowledge_base.apply_knowledge_base(
+        event,
+        req,
+        plugin_context,
+        config,
+        fallback_query=prepared.default_retrieval_query,
+        evidence=evidence,
+    )
 
     # Session plugin filtering precedes builtins, which have their own settings.
     if req.func_tool is not None:
@@ -155,16 +175,11 @@ async def build_main_agent(
     )
     if config.llm_safety_mode:
         persona.apply_safety_instructions(config, req)
-    agent_context = AstrAgentContext(
-        context=plugin_context,
-        event=event,
-        plugin_tools=plugin_tools,
-        plugin_skills=plugin_skills,
-        _runtime=runtime,
-    )
     await computer_use.apply_computer_use(req, plugin_context, config, agent_context)
 
-    runtime_tool_types = []
+    # Register read-only CAS retrieval tools statically from Turn 1 so the tool
+    # schema hash stays constant across turns and never invalidates KV-Cache.
+    runtime_tool_types: list[type] = [ReadToolOutputTool, InspectHistoryImageTool]
     if config.add_cron_tools:
         runtime_tool_types.append(FutureTaskTool)
     if event.platform_meta.support_proactive_message:
@@ -184,12 +199,11 @@ async def build_main_agent(
         return None
 
     # Final instructions describe the assembled capabilities and output mode.
-    if (
-        req.func_tool
-        and req.func_tool.tools
-        and config.tool_schema_mode == "skills_like"
-    ):
-        req.system_prompt += f"\n{TOOL_CALL_PROMPT_SKILLS_LIKE_MODE}\n"
+    if req.func_tool and req.func_tool.tools:
+        if config.tool_schema_mode == "skills_like":
+            req.system_prompt += f"\n{TOOL_CALL_PROMPT_SKILLS_LIKE_MODE}\n"
+        elif config.tool_schema_mode == "deferred_tool_search":
+            req.system_prompt += f"\n{TOOL_CALL_PROMPT_DEFERRED_SEARCH_MODE}\n"
     if event.get_extra("action_type") == "live":
         req.system_prompt += f"\n{LIVE_MODE_SYSTEM_PROMPT}\n"
     req.system_prompt += search_instructions
@@ -207,6 +221,7 @@ async def build_main_agent(
         req,
         event,
         max_size=prepared.image_max_size,
+        max_bytes=prepared.image_max_bytes,
         prepared=prepared.images,
         captioned_refs=prepared.captioned_refs,
         supports_image=providers.supports_modality(provider, "image"),
@@ -232,6 +247,7 @@ async def build_main_agent(
             link_display=event.get_platform_name() == "webchat",
         )
     if config.call_request_hook:
+        prompt_before_hook = req.prompt
         if await call_event_hook(
             event,
             EventType.OnLLMRequestEvent,
@@ -241,11 +257,45 @@ async def build_main_agent(
             else None,
         ):
             return None
+        # Trigger one-shot supplemental KB retrieval when pre-hook input had no
+        # substantive query and a hook populated retrieval_query or prompt.
+        # An explicit req.retrieval_query == "" strictly suppresses retrieval.
+        if not kb_retrieved and (
+            req.retrieval_query is not None or req.prompt != prompt_before_hook
+        ):
+            supplemental_query = None
+            if req.retrieval_query is None:
+                clean_prompt = req.prompt if isinstance(req.prompt, str) else ""
+                if (
+                    not prepared.default_retrieval_query
+                    and isinstance(prompt_before_hook, str)
+                    and (stripped_before := prompt_before_hook.strip())
+                ):
+                    clean_prompt = clean_prompt.strip()
+                    if clean_prompt.startswith(stripped_before):
+                        clean_prompt = clean_prompt.removeprefix(stripped_before)
+                    else:
+                        clean_prompt = clean_prompt.removesuffix(stripped_before)
+                supplemental_query = knowledge_base.extract_retrieval_query(
+                    clean_prompt,
+                    req.extra_user_content_parts,
+                    prompt_prefix=config.provider_settings.get("prompt_prefix"),
+                )
+            await knowledge_base.apply_knowledge_base(
+                event,
+                req,
+                plugin_context,
+                config,
+                add_tool=False,
+                fallback_query=supplemental_query,
+                evidence=evidence,
+            )
         # Hooks may add images; preserve the cache from input preparation.
         await prepare_request_images(
             req,
             event,
             max_size=prepared.image_max_size,
+            max_bytes=prepared.image_max_bytes,
             prepared=prepared.images,
             supports_image=providers.supports_modality(provider, "image"),
         )

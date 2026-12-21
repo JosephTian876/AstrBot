@@ -95,9 +95,9 @@ class ToolImageCache:
             image_bytes = base64.b64decode(base64_data)
             with open(file_path, "wb") as f:
                 f.write(image_bytes)
-            logger.debug(f"Saved tool image to: {file_path}")
+            logger.debug("Saved tool image")
         except Exception as e:
-            logger.error(f"Failed to save tool image: {e}")
+            logger.error("Failed to save tool image (%s)", type(e).__name__)
             raise
 
         return CachedImage(
@@ -128,7 +128,7 @@ class ToolImageCache:
             base64_data = base64.b64encode(image_bytes).decode("utf-8")
             return base64_data, mime_type
         except Exception as e:
-            logger.error(f"Failed to read cached image {file_path}: {e}")
+            logger.error("Failed to read cached image (%s)", type(e).__name__)
             return None
 
 

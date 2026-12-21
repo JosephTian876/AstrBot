@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from copy import deepcopy
 from functools import partial
 
@@ -18,7 +19,14 @@ from astrbot.core.llm_error_messages import (
     LLM_ERROR_CODE_EXTRA_KEY,
     LLM_ERROR_MESSAGE_EXTRA_KEY,
 )
-from astrbot.core.message.components import File, Image, Json, Record, Reply, Video
+from astrbot.core.message.components import (
+    File,
+    Image,
+    Json,
+    Record,
+    Reply,
+    Video,
+)
 from astrbot.core.message.message_event_result import (
     MessageChain,
     MessageEventResult,
@@ -33,6 +41,7 @@ from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.speech_output import stream_speech
 from astrbot.core.utils.active_event_registry import active_event_registry
 from astrbot.core.utils.plugin_scope import plugin_scope
+from astrbot.core.utils.quoted_message.forward_extractor import has_forward_components
 
 from ....context import PipelineContext
 from ...follow_up import (
@@ -75,6 +84,7 @@ class InternalAgentSubStage(Stage):
         capture = None
         consumed = activated = typing = False
         turn = None
+        turn_cancelled = False
         is_wakeup = isinstance(event, AgentWakeupEvent)
         emit_output = not (is_wakeup and event.source in ("cron", "background_task"))
         target = event.agent_session if isinstance(event, AgentWakeupEvent) else None
@@ -93,9 +103,16 @@ class InternalAgentSubStage(Stage):
                 and active_event_registry.get_background_stop_signal(event).is_set()
             ):
                 raise asyncio.CancelledError()
-            has_input = bool(event.message_str and event.message_str.strip()) or any(
-                isinstance(component, (Image, File, Record, Video, Reply))
-                for component in event.message_obj.message
+            has_input = (
+                bool(event.message_str and event.message_str.strip())
+                or has_forward_components(event)
+                or any(
+                    isinstance(
+                        component,
+                        (Image, File, Record, Video, Reply),
+                    )
+                    for component in event.message_obj.message
+                )
             )
             if not has_input and event.get_extra("provider_request") is None:
                 return
@@ -113,6 +130,8 @@ class InternalAgentSubStage(Stage):
             if capture is not None:
                 consumed, activated = await prepare_follow_up_capture(capture)
                 if consumed:
+                    if event.get_extra("_steer_discarded"):
+                        return
                     follow_up = {"target_run_id": capture.target_run_id}
                     if active is not None and event.get_platform_name() == "webchat":
                         target = active.input.event
@@ -166,11 +185,23 @@ class InternalAgentSubStage(Stage):
                     ),
                 )
             active_event_registry.register_agent_stop_callback(event, turn.request_stop)
+            # Only "turn_off" downgrades streaming on non-streaming platforms;
+            # "realtime_segmenting" and "buffer_on_adapter" keep the core
+            # stream active so incremental plugins can consume chunks while
+            # RespondStage selects per-adapter punctuation split vs buffering.
             stream_to_general = (
                 self.unsupported_streaming_strategy == "turn_off"
                 and not event.platform_meta.support_streaming_message
             )
-            chains = present_turn(
+            live = event.get_extra("action_type") == "live"
+            tts_provider = (
+                await self.ctx.plugin_manager.context.get_using_tts_provider_async(
+                    event.unified_msg_origin
+                )
+                if live and emit_output
+                else None
+            )
+            present_chains = present_turn(
                 turn,
                 streaming=streaming,
                 emit_output=emit_output,
@@ -181,48 +212,52 @@ class InternalAgentSubStage(Stage):
                 buffer_intermediate_messages=self.buffer_intermediate_messages,
                 context=self.ctx.plugin_manager.context,
             )
-            live = event.get_extra("action_type") == "live"
-            if live and emit_output:
-                provider = (
-                    await self.ctx.plugin_manager.context.get_using_tts_provider_async(
-                        event.unified_msg_origin
-                    )
+            chains = (
+                stream_speech(present_chains, tts_provider, event=event)
+                if live and emit_output
+                else present_chains
+            )
+            streaming_output = emit_output and (
+                live or streaming and not stream_to_general
+            )
+            try:
+                async with aclosing(chains):
+                    if streaming_output:
+                        event.set_result(
+                            MessageEventResult()
+                            .set_result_content_type(ResultContentType.STREAMING_RESULT)
+                            .set_async_stream(chains)
+                        )
+                        yield
+                    else:
+                        async for chain in chains:
+                            if chain is None:
+                                continue
+                            event.set_result(
+                                MessageEventResult(
+                                    chain=chain.chain,
+                                    type=chain.type,
+                                    result_content_type=ResultContentType.LLM_RESULT,
+                                )
+                            )
+                            yield
+                            event.clear_result()
+            finally:
+                if chains is not present_chains:
+                    await present_chains.aclose()
+            result = await turn.result()
+            if streaming_output and not live:
+                chain = (
+                    MessageChain().message(result.text)
+                    if result.text
+                    else chain_from_content(result.content)
                 )
-                chains = stream_speech(chains, provider, event=event)
-            if emit_output and (live or streaming and not stream_to_general):
                 event.set_result(
-                    MessageEventResult()
-                    .set_result_content_type(ResultContentType.STREAMING_RESULT)
-                    .set_async_stream(chains)
+                    MessageEventResult(
+                        chain=chain.chain,
+                        result_content_type=ResultContentType.STREAMING_FINISH,
+                    )
                 )
-                yield
-                result = await turn.result()
-                if not live:
-                    chain = (
-                        MessageChain().message(result.text)
-                        if result.text
-                        else chain_from_content(result.content)
-                    )
-                    event.set_result(
-                        MessageEventResult(
-                            chain=chain.chain,
-                            result_content_type=ResultContentType.STREAMING_FINISH,
-                        )
-                    )
-            else:
-                async for chain in chains:
-                    if chain is None:
-                        continue
-                    event.set_result(
-                        MessageEventResult(
-                            chain=chain.chain,
-                            type=chain.type,
-                            result_content_type=ResultContentType.LLM_RESULT,
-                        )
-                    )
-                    yield
-                    event.clear_result()
-                result = await turn.result()
             if result.status == TurnStatus.CANCELLED and not event.get_extra(
                 "agent_user_aborted"
             ):
@@ -236,8 +271,9 @@ class InternalAgentSubStage(Stage):
                     raise RuntimeError(
                         f"Wakeup agent failed: {result.error.message if result.error else 'unknown error'}"
                     )
-        except asyncio.CancelledError:
-            if turn is not None:
+        except (asyncio.CancelledError, GeneratorExit):
+            if turn is not None and not turn_cancelled and not turn.done:
+                turn_cancelled = True
                 await turn.cancel()
             raise
         except Exception as exc:
@@ -271,7 +307,8 @@ class InternalAgentSubStage(Stage):
                 active_event_registry.unregister_agent_stop_callback(
                     event, turn.request_stop
                 )
-                if not turn.done:
+                if not turn_cancelled and not turn.done:
+                    turn_cancelled = True
                     await turn.cancel()
             if typing:
                 try:

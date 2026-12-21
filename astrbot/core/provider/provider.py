@@ -1,9 +1,11 @@
 import abc
 import asyncio
 import os
+import time
 from collections.abc import AsyncGenerator, Mapping
 from typing import Literal, TypeAlias, Union
 
+from astrbot import logger
 from astrbot.core.agent.message import ContentPart, Message
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.provider.entities import (
@@ -19,6 +21,7 @@ from astrbot.core.provider.entities import (
 from astrbot.core.provider.headers import build_provider_headers
 from astrbot.core.provider.register import provider_cls_map
 from astrbot.core.utils.astrbot_path import get_astrbot_path
+from astrbot.core.utils.plugin_scope import current_plugin_id
 
 Providers: TypeAlias = Union[
     "Provider",
@@ -75,6 +78,12 @@ class AbstractProvider(abc.ABC):
 class Provider(AbstractProvider):
     """Chat Provider"""
 
+    _VALID_STREAMING_MODES: frozenset[str] = frozenset(
+        {"inherit", "force_on", "force_off", "auto"}
+    )
+    _AUTO_STREAM_EMPTY_STREAK_LIMIT: int = 3
+    _AUTO_STREAM_COOLDOWN_SECONDS: float = 600.0
+
     def __init__(
         self,
         provider_config: dict,
@@ -82,6 +91,102 @@ class Provider(AbstractProvider):
     ) -> None:
         super().__init__(provider_config)
         self.provider_settings = provider_settings
+
+    def resolve_streaming_mode(
+        self,
+    ) -> Literal["inherit", "force_on", "force_off", "auto"]:
+        """Return the normalized per-provider streaming policy.
+
+        Defaults to ``"inherit"`` so caller/global streaming preferences are
+        preserved unless explicitly opted in.
+
+        Returns:
+            One of ``"inherit"``, ``"force_on"``, ``"force_off"``, or ``"auto"``.
+        """
+        cfg = getattr(self, "provider_config", None)
+        raw = (
+            cfg.get("streaming_mode", "inherit") if isinstance(cfg, dict) else "inherit"
+        )
+        if isinstance(raw, str):
+            norm = raw.strip().lower()
+            if norm in self._VALID_STREAMING_MODES:
+                return norm  # type: ignore[return-value]
+        return "inherit"
+
+    def should_use_streaming(
+        self,
+        requested: bool,
+        *,
+        is_background: bool | None = None,
+    ) -> bool:
+        """Resolve whether this provider call should use streaming transport.
+
+        Args:
+            requested: Caller's requested streaming flag.
+            is_background: Optional override indicating a background/plugin call.
+                When omitted, inferred from ``current_plugin_id`` and
+                ``current_message_event``.
+
+        Returns:
+            True to use streaming transport, False for non-streaming.
+        """
+        mode = self.resolve_streaming_mode()
+        if mode == "inherit":
+            return bool(requested)
+        if mode == "force_on":
+            return True
+        if mode == "force_off":
+            return False
+        # mode == "auto"
+        if not requested:
+            return False
+        if is_background is None:
+            # Message events import ProviderRequest while this package initializes.
+            from astrbot.core.platform.astr_message_event import current_message_event
+
+            is_background = (
+                current_plugin_id.get() is not None
+                or current_message_event.get() is None
+            )
+        if is_background:
+            return False
+        disabled_until = getattr(self, "_auto_stream_disabled_until", 0.0)
+        if time.monotonic() < disabled_until:
+            return False
+        return True
+
+    def record_stream_health(self, *, empty_output: bool = False) -> None:
+        """Update per-provider streaming health state for ``streaming_mode="auto"``.
+
+        Args:
+            empty_output: True when a streaming call ended with empty output
+                before yielding any usable content.
+        """
+        if not empty_output:
+            self._auto_stream_empty_streak = 0
+            return
+        streak = int(getattr(self, "_auto_stream_empty_streak", 0)) + 1
+        self._auto_stream_empty_streak = streak
+        if (
+            self.resolve_streaming_mode() == "auto"
+            and streak >= self._AUTO_STREAM_EMPTY_STREAK_LIMIT
+        ):
+            self._auto_stream_disabled_until = (
+                time.monotonic() + self._AUTO_STREAM_COOLDOWN_SECONDS
+            )
+            self._auto_stream_empty_streak = 0
+            provider_id = (
+                self.provider_config.get("id", "unknown")
+                if isinstance(getattr(self, "provider_config", None), dict)
+                else "unknown"
+            )
+            logger.warning(
+                "Provider %s encountered %d consecutive empty streaming responses; "
+                "temporarily falling back to non-streaming for %.0fs.",
+                provider_id,
+                self._AUTO_STREAM_EMPTY_STREAK_LIMIT,
+                self._AUTO_STREAM_COOLDOWN_SECONDS,
+            )
 
     @abc.abstractmethod
     def get_current_key(self) -> str:
@@ -116,6 +221,7 @@ class Provider(AbstractProvider):
         extra_user_content_parts: list[ContentPart] | None = None,
         tool_choice: Literal["auto", "required"] = "auto",
         request_max_retries: int | None = None,
+        reasoning_effort: str | None = None,
         **kwargs,
     ) -> LLMResponse:
         """获得 LLM 的文本对话结果。会使用当前的模型进行对话。
@@ -131,6 +237,7 @@ class Provider(AbstractProvider):
             tool_calls_result: 回传给 LLM 的工具调用结果。参考: https://platform.openai.com/docs/guides/function-calling
             extra_user_content_parts: 额外的内容块列表，用于在用户消息后添加额外的文本块（如系统提醒、指令等）
             request_max_retries: 可重试请求错误的最大尝试次数，包含首次请求。
+            reasoning_effort: 可选的单次请求思考强度覆盖（如 ``off`` / ``minimal`` / ``low`` / ``medium`` / ``high``）。
             kwargs: 其他参数
 
         Notes:
@@ -154,6 +261,7 @@ class Provider(AbstractProvider):
         model: str | None = None,
         tool_choice: Literal["auto", "required"] = "auto",
         request_max_retries: int | None = None,
+        reasoning_effort: str | None = None,
         **kwargs,
     ) -> AsyncGenerator[LLMResponse, None]:
         """获得 LLM 的流式文本对话结果。会使用当前的模型进行对话。在生成的最后会返回一次完整的结果。
@@ -168,6 +276,7 @@ class Provider(AbstractProvider):
             contexts: 上下文，和 prompt 二选一使用
             tool_calls_result: 回传给 LLM 的工具调用结果。参考: https://platform.openai.com/docs/guides/function-calling
             request_max_retries: 可重试请求错误的最大尝试次数，包含首次请求。
+            reasoning_effort: 可选的单次请求思考强度覆盖（如 ``off`` / ``minimal`` / ``low`` / ``medium`` / ``high``）。
             kwargs: 其他参数
 
         Notes:
@@ -206,12 +315,28 @@ class Provider(AbstractProvider):
         for message in messages:
             if isinstance(message, Message):
                 dicts.append(message.model_dump())
-            elif "_turn_continuation" in message:
-                dicts.append(
-                    {k: v for k, v in message.items() if k != "_turn_continuation"}
-                )
             else:
-                dicts.append(message)
+                cleaned = message
+                if "_turn_continuation" in cleaned or "_no_save" in cleaned:
+                    cleaned = {
+                        k: v
+                        for k, v in cleaned.items()
+                        if k not in {"_turn_continuation", "_no_save"}
+                    }
+                content = cleaned.get("content")
+                if isinstance(content, list) and any(
+                    isinstance(part, dict) and "_no_save" in part for part in content
+                ):
+                    cleaned = {
+                        **cleaned,
+                        "content": [
+                            {k: v for k, v in part.items() if k != "_no_save"}
+                            if isinstance(part, dict) and "_no_save" in part
+                            else part
+                            for part in content
+                        ],
+                    }
+                dicts.append(cleaned)
 
         return dicts
 
