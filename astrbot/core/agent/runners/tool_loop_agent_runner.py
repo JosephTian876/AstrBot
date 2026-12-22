@@ -2590,10 +2590,27 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                         self._last_outbound_system_prompt
                                     )
                                 )
-                            local_est = self._tool_result_token_counter.count_tokens(
-                                effective_contexts,
-                                extra_overhead_tokens=effective_tool_overhead,
-                            )
+                            if hasattr(
+                                self._tool_result_token_counter,
+                                "estimate_usage_bounds",
+                            ):
+                                (
+                                    local_est,
+                                    underreport_floor,
+                                    substantial_local,
+                                ) = self._tool_result_token_counter.estimate_usage_bounds(
+                                    effective_contexts,
+                                    extra_overhead_tokens=effective_tool_overhead,
+                                )
+                            else:
+                                local_est = (
+                                    self._tool_result_token_counter.count_tokens(
+                                        effective_contexts,
+                                        extra_overhead_tokens=effective_tool_overhead,
+                                    )
+                                )
+                                underreport_floor = int(local_est * 0.30)
+                                substantial_local = local_est >= 2048
                             self._last_outbound_contexts = None
                             self._last_outbound_func_tool = self._UNSET_OUTBOUND_TOOL
                             self._last_outbound_system_prompt = None
@@ -2616,7 +2633,9 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 and reported_input <= self._last_reported_input_tokens
                             )
                             underreport_suspect = (
-                                local_est >= 2048 and reported_context < local_est * 0.5
+                                substantial_local
+                                and local_est >= 2048
+                                and reported_context < underreport_floor
                             )
                             if (
                                 zero_output_suspect

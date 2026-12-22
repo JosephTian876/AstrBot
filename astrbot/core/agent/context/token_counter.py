@@ -65,11 +65,109 @@ class EstimateTokenCounter:
     are all counted so that the context compressor can trigger in time.
     """
 
-    _UNDERREPORT_RATIO: float = 0.5
+    # Lower-bound calibration for detecting broken relays that drop history/tool
+    # payloads while avoiding false positives on high-compression tokenizers
+    # (e.g. Gemini SentencePiece ~0.20 tok/char on mixed JSON/chat logs or
+    # ~258 tok/image vs IMAGE_TOKEN_ESTIMATE=765).
+    _UNDERREPORT_RATIO: float = 0.30
+    _UNDERREPORT_IMAGE_MIN_TOKENS: int = 85
+    _UNDERREPORT_AUDIO_MIN_TOKENS: int = 100
     _UNDERREPORT_MIN_TEXT_TOKENS: int = 512
     _UNDERREPORT_MIN_TOTAL_TOKENS: int = 2048
     _UNDERREPORT_WARN_INTERVAL_S: float = 60.0
     _last_underreport_warn_at: float = 0.0
+
+    def _measure_components(
+        self,
+        messages: Sequence[Message | Mapping[str, Any]],
+        extra_overhead_tokens: int = 0,
+    ) -> tuple[int, int, int]:
+        """Return ``(text_and_tool_tokens, image_count, audio_count)``."""
+        text_and_tool_total = max(0, int(extra_overhead_tokens))
+        image_count = 0
+        audio_count = 0
+        for msg in messages:
+            is_mapping = isinstance(msg, Mapping)
+            content = (
+                msg.get("content") if is_mapping else getattr(msg, "content", None)
+            )
+            if isinstance(content, str):
+                text_and_tool_total += self._estimate_tokens(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, TextPart):
+                        text_and_tool_total += self._estimate_tokens(part.text)
+                    elif isinstance(part, ThinkPart):
+                        text_and_tool_total += self._estimate_tokens(part.think)
+                    elif isinstance(part, ImageURLPart):
+                        image_count += 1
+                    elif isinstance(part, AudioURLPart):
+                        audio_count += 1
+                    elif isinstance(part, Mapping):
+                        part_type = part.get("type")
+                        if part_type == "text":
+                            text = part.get("text")
+                            if isinstance(text, str):
+                                text_and_tool_total += self._estimate_tokens(text)
+                        elif part_type in {"thinking", "think", "reasoning"}:
+                            think = (
+                                part.get("thinking")
+                                or part.get("think")
+                                or part.get("text")
+                            )
+                            if isinstance(think, str):
+                                text_and_tool_total += self._estimate_tokens(think)
+                        elif part_type in {"image_url", "image", "input_image"}:
+                            image_count += 1
+                        elif part_type in {"audio_url", "input_audio", "audio"}:
+                            audio_count += 1
+
+            tool_calls = (
+                msg.get("tool_calls")
+                if is_mapping
+                else getattr(msg, "tool_calls", None)
+            )
+            if tool_calls:
+                for tc in tool_calls:
+                    tc_str = json.dumps(
+                        tc if isinstance(tc, dict) else tc.model_dump(),
+                        ensure_ascii=False,
+                    )
+                    text_and_tool_total += self._estimate_tokens(tc_str)
+
+        return text_and_tool_total, image_count, audio_count
+
+    def estimate_usage_bounds(
+        self,
+        messages: Sequence[Message | Mapping[str, Any]],
+        extra_overhead_tokens: int = 0,
+    ) -> tuple[int, int, bool]:
+        """Estimate ``(local_est, underreport_floor, substantial_local)``.
+
+        ``local_est`` preserves the conservative character/media estimate used
+        when API usage is unavailable. ``underreport_floor`` separates media
+        from text/tool estimates so legitimate high-compression tokenizers and
+        lower provider image billing (e.g. 85-258 tokens/image vs 765) do not
+        trip the severe-underreport guard while genuinely broken relays (e.g.
+        reporting 0 or a few hundred tokens for large prompts) are still caught.
+        """
+        text_and_tool_total, image_count, audio_count = self._measure_components(
+            messages, extra_overhead_tokens=extra_overhead_tokens
+        )
+        media_total = (
+            image_count * IMAGE_TOKEN_ESTIMATE + audio_count * AUDIO_TOKEN_ESTIMATE
+        )
+        local_est = text_and_tool_total + media_total
+        underreport_floor = (
+            int(text_and_tool_total * self._UNDERREPORT_RATIO)
+            + image_count * self._UNDERREPORT_IMAGE_MIN_TOKENS
+            + audio_count * self._UNDERREPORT_AUDIO_MIN_TOKENS
+        )
+        substantial_local = (
+            text_and_tool_total >= self._UNDERREPORT_MIN_TEXT_TOKENS
+            or local_est >= self._UNDERREPORT_MIN_TOTAL_TOKENS
+        )
+        return local_est, underreport_floor, substantial_local
 
     def count_tokens(
         self,
@@ -82,10 +180,11 @@ class EstimateTokenCounter:
         """Count tokens in ``messages`` with a guarded floor against under-reporting.
 
         When an upstream provider or relay severely under-reports
-        ``trusted_token_usage`` relative to the local estimate (for example,
-        counting only plain text while omitting tool calls, tool results, or
-        tool schemas), fall back to ``max(trusted_token_usage, local_est)`` so
-        context compaction still triggers before hitting API context limits.
+        ``trusted_token_usage`` relative to the calibrated underreport floor
+        (for example, counting only plain text while omitting tool calls, tool
+        results, or tool schemas), fall back to ``max(trusted_token_usage,
+        local_est)`` so context compaction still triggers before hitting API
+        context limits.
 
         Args:
             messages: Conversation messages (``Message`` instances or wire dicts)
@@ -106,71 +205,12 @@ class EstimateTokenCounter:
         if trusted_token_usage > 0 and not allow_underreport_guard:
             return trusted_token_usage
 
-        text_and_tool_total = max(0, int(extra_overhead_tokens))
-        media_total = 0
-        for msg in messages:
-            is_mapping = isinstance(msg, Mapping)
-            content = (
-                msg.get("content") if is_mapping else getattr(msg, "content", None)
-            )
-            if isinstance(content, str):
-                text_and_tool_total += self._estimate_tokens(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if isinstance(part, TextPart):
-                        text_and_tool_total += self._estimate_tokens(part.text)
-                    elif isinstance(part, ThinkPart):
-                        text_and_tool_total += self._estimate_tokens(part.think)
-                    elif isinstance(part, ImageURLPart):
-                        media_total += IMAGE_TOKEN_ESTIMATE
-                    elif isinstance(part, AudioURLPart):
-                        media_total += AUDIO_TOKEN_ESTIMATE
-                    elif isinstance(part, Mapping):
-                        part_type = part.get("type")
-                        if part_type == "text":
-                            text = part.get("text")
-                            if isinstance(text, str):
-                                text_and_tool_total += self._estimate_tokens(text)
-                        elif part_type in {"thinking", "think", "reasoning"}:
-                            think = (
-                                part.get("thinking")
-                                or part.get("think")
-                                or part.get("text")
-                            )
-                            if isinstance(think, str):
-                                text_and_tool_total += self._estimate_tokens(think)
-                        elif part_type in {"image_url", "image"}:
-                            media_total += IMAGE_TOKEN_ESTIMATE
-                        elif part_type in {"audio_url", "input_audio", "audio"}:
-                            media_total += AUDIO_TOKEN_ESTIMATE
-
-            tool_calls = (
-                msg.get("tool_calls")
-                if is_mapping
-                else getattr(msg, "tool_calls", None)
-            )
-            if tool_calls:
-                for tc in tool_calls:
-                    tc_str = json.dumps(
-                        tc if isinstance(tc, dict) else tc.model_dump(),
-                        ensure_ascii=False,
-                    )
-                    text_and_tool_total += self._estimate_tokens(tc_str)
-
-        local_est = text_and_tool_total + media_total
+        local_est, underreport_floor, substantial_local = self.estimate_usage_bounds(
+            messages, extra_overhead_tokens=extra_overhead_tokens
+        )
 
         if trusted_token_usage > 0:
-            # Small single-image turns may legitimately bill far fewer API
-            # tokens than IMAGE_TOKEN_ESTIMATE. Only override severely
-            # under-reported counts once text/tool or total size is substantial.
-            substantial_local = (
-                text_and_tool_total >= self._UNDERREPORT_MIN_TEXT_TOKENS
-                or local_est >= self._UNDERREPORT_MIN_TOTAL_TOKENS
-            )
-            if (
-                substantial_local
-                and trusted_token_usage < local_est * self._UNDERREPORT_RATIO
-            ):
+            if substantial_local and trusted_token_usage < underreport_floor:
                 now = time.monotonic()
                 if (
                     now - self._last_underreport_warn_at
@@ -178,10 +218,11 @@ class EstimateTokenCounter:
                 ):
                     self._last_underreport_warn_at = now
                     logger.warning(
-                        "Provider reported suspiciously low token usage (%d vs local estimate %d); "
+                        "Provider reported suspiciously low token usage (%d vs local estimate %d, floor %d); "
                         "using guarded lower bound %d for context tracking.",
                         trusted_token_usage,
                         local_est,
+                        underreport_floor,
                         max(trusted_token_usage, local_est),
                     )
                 return max(trusted_token_usage, local_est)

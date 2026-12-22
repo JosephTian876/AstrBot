@@ -1231,3 +1231,147 @@ async def test_usage_guard_uses_outbound_projected_contexts_and_preserves_proxy_
     assert not any("Suspect provider token usage" in w for w in warnings)
     assert runner3.stats.current_context_tokens == smaller_est
     assert conv3.token_usage == smaller_est + 64
+
+
+@pytest.mark.asyncio
+async def test_underreport_guard_avoids_false_positive_on_high_compression_gemini_and_images(
+    monkeypatch,
+):
+    """Calibrated underreport floor prevents 2x false inflation on Gemini 40K-43K + 11 images while catching real bad relays."""
+    from astrbot.core.agent.context.token_counter import EstimateTokenCounter
+    from astrbot.core.agent.hooks import BaseAgentRunHooks
+    from astrbot.core.agent.run_context import ContextWrapper
+    from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
+    from astrbot.core.agent.runners.tool_loop_agent_runner import (
+        logger as runner_logger,
+    )
+    from astrbot.core.agent.tool_executor import BaseFunctionToolExecutor
+    from astrbot.core.provider.entities import LLMResponse, ProviderRequest, TokenUsage
+
+    counter = EstimateTokenCounter()
+    # Replicate exact live L53690/L53874 profile: ~200K mixed CJK/ASCII chars + 11 images
+    # -> EstimateTokenCounter local_est ~84K-87K while Gemini bills ~40.6K-43.2K tokens.
+    live_wire_msgs = [
+        {"role": "system", "content": "S" * 32_763},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "中" * 52_000 + "a" * 116_000},
+                *[
+                    {"type": "image_url", "image_url": {"url": f"https://img/{i}.png"}}
+                    for i in range(11)
+                ],
+            ],
+        },
+    ]
+    local_est, floor, substantial = counter.estimate_usage_bounds(live_wire_msgs)
+    assert 80_000 <= local_est <= 92_000
+    assert substantial is True
+    assert floor < 30_000
+    # 1. Counter itself must trust legitimate Gemini 40,623 & 43,179 reports without doubling to 84K
+    assert counter.count_tokens(live_wire_msgs, trusted_token_usage=40_623) == 40_623
+    assert counter.count_tokens(live_wire_msgs, trusted_token_usage=43_179) == 43_179
+    # 2. Image-heavy small text turn (11 images + 200 text tokens -> local_est ~8,615)
+    #    must accept Gemini (~3,038) & OpenAI low-detail (~1,135), yet still catch 50-token bad relay
+    img_heavy = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "a" * 670},
+                *[
+                    {"type": "image_url", "image_url": {"url": f"https://img/{i}.png"}}
+                    for i in range(11)
+                ],
+            ],
+        }
+    ]
+    assert counter.count_tokens(img_heavy, trusted_token_usage=3_038) == 3_038
+    assert counter.count_tokens(img_heavy, trusted_token_usage=1_135) == 1_135
+    assert counter.count_tokens(img_heavy, trusted_token_usage=50) >= 8_500
+
+    # 3. Full ToolLoopAgentRunner step: Gemini 40,623/59 and 43,179/78 must NOT warn or double
+    class _DummyExecutor(BaseFunctionToolExecutor):
+        async def execute(self, tool, run_context, **tool_args):
+            if False:
+                yield None
+
+    class _MockProvider:
+        def __init__(self, reported_input: int, reported_output: int):
+            self.reported_input = reported_input
+            self.reported_output = reported_output
+            self.provider_config = {"id": "sta1n/gemini-4-hydrogen"}
+            self.meta = lambda: SimpleNamespace(
+                id="sta1n/gemini-4-hydrogen", model="gemini-4-hydrogen"
+            )
+
+        def get_model(self) -> str:
+            return "gemini-4-hydrogen"
+
+        async def text_chat(self, **kwargs):
+            resp = LLMResponse(role="assistant", completion_text="嗯。")
+            resp.usage = TokenUsage(
+                input_other=self.reported_input,
+                input_cached=0,
+                output=self.reported_output,
+            )
+            resp.context_token_usage = self.reported_input + self.reported_output
+            return resp
+
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        runner_logger,
+        "warning",
+        lambda msg, *args, **kw: warnings.append(msg % args if args else str(msg)),
+    )
+
+    for rep_in, rep_out in ((40_623, 59), (43_179, 78)):
+        warnings.clear()
+        conv = SimpleNamespace(cid=f"cid-gem-{rep_in}", token_usage=0)
+        runner = ToolLoopAgentRunner()
+        await runner.reset(
+            provider=_MockProvider(rep_in, rep_out),
+            request=ProviderRequest(prompt="hi", conversation=conv),
+            run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+            tool_executor=_DummyExecutor(),
+            agent_hooks=BaseAgentRunHooks(),
+            streaming=False,
+        )
+        orig_rec = runner._recorded_responses
+
+        async def _proj_rec(payload, *, contexts, streaming, _orig=orig_rec, **kwargs):
+            async for item in _orig(
+                payload, contexts=live_wire_msgs, streaming=streaming, **kwargs
+            ):
+                yield item
+
+        runner._recorded_responses = _proj_rec  # type: ignore[method-assign]
+        _ = [r async for r in runner.step()]
+        assert not any("Suspect provider token usage" in w for w in warnings)
+        assert conv.token_usage == rep_in + rep_out
+        assert runner.stats.current_context_tokens == rep_in
+
+    # 4. Genuinely broken relay reporting 500 tokens on the exact same 84K wire payload MUST still be caught!
+    warnings.clear()
+    ToolLoopAgentRunner._suspect_usage_warn_at.clear()
+    conv_bad = SimpleNamespace(cid="cid-bad-relay", token_usage=0)
+    runner_bad = ToolLoopAgentRunner()
+    await runner_bad.reset(
+        provider=_MockProvider(500, 64),
+        request=ProviderRequest(prompt="hi", conversation=conv_bad),
+        run_context=ContextWrapper(context=SimpleNamespace(event=None)),
+        tool_executor=_DummyExecutor(),
+        agent_hooks=BaseAgentRunHooks(),
+        streaming=False,
+    )
+    orig_bad = runner_bad._recorded_responses
+
+    async def _proj_bad(payload, *, contexts, streaming, **kwargs):
+        async for item in orig_bad(
+            payload, contexts=live_wire_msgs, streaming=streaming, **kwargs
+        ):
+            yield item
+
+    runner_bad._recorded_responses = _proj_bad  # type: ignore[method-assign]
+    _ = [r async for r in runner_bad.step()]
+    assert any("Suspect provider token usage" in w for w in warnings)
+    assert conv_bad.token_usage == local_est
