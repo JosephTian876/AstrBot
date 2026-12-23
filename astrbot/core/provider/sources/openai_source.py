@@ -1288,6 +1288,7 @@ class ProviderOpenAIOfficial(Provider):
                 f"OpenAI completion has no choices. response_id={completion.id}"
             )
         choice = completion.choices[0]
+        has_generated_text = False
 
         # parse the text completion
         if choice.message.content is not None:
@@ -1305,6 +1306,7 @@ class ProviderOpenAIOfficial(Provider):
             completion_text = re.sub(
                 r"</(?:think|thinking)>\s*$", "", completion_text
             ).strip()
+            has_generated_text = bool(completion_text)
             llm_response.result_chain = MessageChain().message(completion_text)
         elif refusal := getattr(choice.message, "refusal", None):
             refusal_text = self._normalize_content(refusal)
@@ -1320,13 +1322,27 @@ class ProviderOpenAIOfficial(Provider):
         llm_response.finish_reason = choice.finish_reason
 
         # Content filter takes precedence over tool-call argument validation.
+        # Preserve non-empty generated text instead of discarding a streamed reply;
+        # still raise when empty so refusal fallback triggers normally.
         if choice.finish_reason == "content_filter":
-            raise Exception(
-                "API 返回的 completion 由于内容安全过滤被拒绝(非 AstrBot)。",
-            )
+            if has_generated_text:
+                logger.warning(
+                    "OpenAI completion ended with finish_reason=content_filter; "
+                    "preserving non-empty generated text and dropping tool calls. "
+                    "response_id=%s",
+                    completion.id,
+                )
+            else:
+                raise Exception(
+                    "API 返回的 completion 由于内容安全过滤被拒绝(非 AstrBot)。",
+                )
 
         # parse tool calls if any
-        if choice.message.tool_calls and tools is not None:
+        if (
+            choice.message.tool_calls
+            and tools is not None
+            and choice.finish_reason != "content_filter"
+        ):
             args_ls = []
             func_name_ls = []
             tool_call_ids = []

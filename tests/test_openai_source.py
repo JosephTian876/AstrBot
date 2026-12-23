@@ -1758,10 +1758,22 @@ async def test_query_stream_ends_with_final_response_when_output_is_cut_off(
         assert not res[-1].is_chunk and res[-1].completion_text == "partial answer"
         assert not res[-1].tools_call_name
 
+        # Content filter with non-empty generated text preserves the reply;
+        # empty content_filter still raises so refusal fallback can run.
+        filtered = await run(
+            [
+                ({"role": "assistant", "content": "partial filtered"}, None),
+                (None, "content_filter"),
+            ]
+        )
+        assert not filtered[-1].is_chunk
+        assert filtered[-1].completion_text == "partial filtered"
+        assert filtered[-1].finish_reason == "content_filter"
+
         with pytest.raises(Exception, match="内容安全过滤"):
             await run(
                 [
-                    ({"role": "assistant", "content": "bad"}, None),
+                    ({"role": "assistant", "content": ""}, None),
                     (None, "content_filter"),
                 ]
             )
@@ -3300,6 +3312,7 @@ async def test_openai_handle_api_error_reraises_parser_errors(err):
     finally:
         await provider.terminate()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["standard", "stream"])
 @pytest.mark.parametrize(
@@ -3344,6 +3357,7 @@ async def test_openrouter_anthropic_cache_control_overrides(
         captured.update(kwargs)
         base = {"id": "or-1", "created": 0, "model": kwargs["model"]}
         if streaming:
+
             async def _stream():
                 yield ChatCompletionChunk.model_validate(
                     {
