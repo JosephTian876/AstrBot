@@ -276,3 +276,30 @@ async def test_repeated_close_waits_for_cleanup_without_cancelling_it_twice():
     release_cleanup.set()
     await asyncio.wait_for(asyncio.gather(first_close, second_close), 1)
     assert (await turn.result()).status == TurnStatus.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_lock_wait_warning_and_soft_abort_cancel_releases_session_lock(caplog):
+    from astrbot.core.utils.session_lock import SessionLockManager
+
+    lock_mgr = SessionLockManager()
+    session = RecordingSession()
+    session._LOCK_WAIT_WARN_SECONDS = 0.02
+    session._execution_scope = lambda: lock_mgr.acquire_lock(session.umo)
+
+    first = await session.run_turn(make_input("first"))
+    await asyncio.wait_for(session.entered.get(), 1)
+    with caplog.at_level("WARNING"):
+        second = await session.run_turn(make_input("second"))
+        await asyncio.sleep(0.05)
+
+    assert any(
+        first.id in rec.message and "execution lock" in rec.message
+        for rec in caplog.records
+    )
+    first.request_stop()
+    await first.cancel()
+    session.release.set()
+    assert (await asyncio.wait_for(second.result(), 1)).text == "second"
+    assert session.umo not in lock_mgr._get_loop_manager()._locks
+    await session.close()

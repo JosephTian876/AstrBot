@@ -2,13 +2,16 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from astrbot.core import logger
 from astrbot.core.exceptions import ConversationPersistenceError
 from astrbot.core.utils.event_id import new_event_id
+from astrbot.core.utils.network_utils import is_connection_error
 
 from ...provider.modalities import (
     log_context_sanitize_stats,
     sanitize_contexts_by_modalities,
 )
+from ...provider.sources.request_retry import _get_status_code
 from ..message import Message, dump_messages
 from ..response import AgentResponse
 from .token_counter import EstimateTokenCounter, TokenCounter
@@ -62,11 +65,43 @@ def _extract_system_messages(messages: list[Message]) -> list[Message]:
     return result
 
 
+def _is_multimodal_rejection_error(exc: BaseException) -> bool:
+    """Return True only for genuine multimodal rejections, never timeouts/network errors."""
+    if (
+        isinstance(exc, (TimeoutError, ConnectionError))
+        or type(exc).__name__
+        in {"APITimeoutError", "APIConnectionError", "ReadTimeout", "ConnectTimeout"}
+        or is_connection_error(exc)
+    ):
+        return False
+    status = _get_status_code(exc)
+    if status == 415:
+        return True
+    detail = str(exc).lower()
+    markers = (
+        ("not a vlm", "image", "audio", "vision", "multimodal", "media")
+        if status in {400, 422}
+        else (
+            "not a vlm",
+            "does not support image",
+            "image input not supported",
+            "audio input not supported",
+            "unsupported media",
+            "unsupported mime",
+        )
+    )
+    return (status in {400, 422} or status is None) and any(
+        m in detail for m in markers
+    )
+
+
 class LLMSummaryCompressor:
     """LLM-based summary compressor.
     Uses LLM to summarize old conversation history while keeping a recent token
     budget as exact context.
     """
+
+    DEFAULT_COMPACTION_TIMEOUT_S: float = 45.0
 
     TASK_CONTINUATION_INSTRUCTION = (
         "If a task appears to be in progress, end the summary with the latest "
@@ -81,6 +116,7 @@ class LLMSummaryCompressor:
         compression_threshold: float = 0.82,
         token_counter: TokenCounter | None = None,
         request_event_emitter: Callable[[AgentResponse], Awaitable[None]] | None = None,
+        compaction_timeout: float = DEFAULT_COMPACTION_TIMEOUT_S,
     ) -> None:
         """Initialize the LLM summary compressor.
 
@@ -92,12 +128,15 @@ class LLMSummaryCompressor:
             compression_threshold: The compression trigger threshold (default: 0.82).
             token_counter: Optional context token estimator.
             request_event_emitter: Optional acknowledged runner event sink.
+            compaction_timeout: Bounded wall-clock deadline in seconds for summary
+                generation (default: 45.0). Non-positive disables the deadline.
         """
         self.provider = provider
         self.request_event_emitter = request_event_emitter
         self.keep_recent_ratio = min(max(float(keep_recent_ratio), 0.0), 0.3)
         self.compression_threshold = compression_threshold
         self.token_counter = token_counter or EstimateTokenCounter()
+        self.compaction_timeout = float(compaction_timeout)
 
         self.instruction_text = instruction_text or (
             "Based on our full conversation history, produce a concise summary of key takeaways and/or project progress.\n"
@@ -298,25 +337,52 @@ class LLMSummaryCompressor:
         status = "failed"
         error_code = None
         event_id = new_event_id()
+        timeout_s = self.compaction_timeout if self.compaction_timeout > 0 else None
+        attempts = [sanitized_summary_contexts]
         try:
-            response = await self.provider.text_chat(
-                contexts=sanitized_summary_contexts,
-                request_max_retries=1,
-            )
-            summary_content = (response.completion_text or "").strip()
-            if response.role == "err":
-                raise RuntimeError(summary_content or "Summary model returned an error")
-            if not summary_content:
-                raise RuntimeError("Summary model returned an empty summary")
-            status = "completed"
+            summary_content = ""
+            async with asyncio.timeout(timeout_s):
+                for idx, attempt_contexts in enumerate(attempts):
+                    response = None
+                    try:
+                        response = await self.provider.text_chat(
+                            contexts=attempt_contexts, request_max_retries=1
+                        )
+                        summary_content = (response.completion_text or "").strip()
+                        if response.role == "err":
+                            raise RuntimeError(
+                                summary_content or "Summary model returned an error"
+                            )
+                        if not summary_content:
+                            raise RuntimeError(
+                                "Summary model returned an empty summary"
+                            )
+                        status = "completed"
+                        break
+                    except Exception as exc:
+                        if idx == 0 and _is_multimodal_rejection_error(exc):
+                            text_only, stats = sanitize_contexts_by_modalities(
+                                sanitized_summary_contexts, ["text", "tool_use"]
+                            )
+                            if stats.fixed_image_blocks or stats.fixed_audio_blocks:
+                                logger.warning(
+                                    "LLM context compression rejected multimodal input; "
+                                    "retrying text-only."
+                                )
+                                attempts.append(text_only)
+                                continue
+                        raise
         except asyncio.CancelledError:
             status = "cancelled"
             raise
         except Exception as exc:
             error_code = type(exc).__name__
-            raise RuntimeError(
-                f"Context compression failed: {str(exc) or error_code}"
-            ) from exc
+            if isinstance(exc, TimeoutError):
+                response = None
+                detail = str(exc) or f"timed out after {self.compaction_timeout:g}s"
+            else:
+                detail = str(exc) or error_code
+            raise RuntimeError(f"Context compression failed: {detail}") from exc
         finally:
             if self.request_event_emitter:
                 payload = {

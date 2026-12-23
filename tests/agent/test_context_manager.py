@@ -953,3 +953,49 @@ async def test_failed_custom_compressor_cannot_pop_original_messages():
         ).process(messages, trusted_token_usage=100)
     assert comp.calls == 1
     assert messages == [Message(role="user", content="latest")]
+
+
+@pytest.mark.asyncio
+async def test_summary_compressor_enforces_timeout_and_guards_media_retry():
+    import asyncio
+
+    from astrbot.core.agent.context.compressor import LLMSummaryCompressor
+
+    img = ImageURLPart(image_url=ImageURLPart.ImageURL(url="data:image/png;base64,AA"))
+    msgs = [
+        Message(role="system", content="sys"),
+        Message(role="user", content=[TextPart(text="hi"), img]),
+        Message(role="assistant", content="done"),
+    ]
+    slow, calls = MockProvider(), 0
+
+    async def hang(**_):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(5)
+
+    slow.text_chat = hang
+    with pytest.raises(RuntimeError, match="timed out after 0.05s"):
+        await LLMSummaryCompressor(
+            slow, keep_recent_ratio=0.0, compaction_timeout=0.05
+        )(msgs)
+    assert calls == 1
+
+    class BadMediaError(Exception):
+        status_code = 400
+
+    media = MockProvider()
+    media.text_chat = AsyncMock(
+        side_effect=[
+            BadMediaError("model does not support image_url input"),
+            LLMResponse(role="assistant", completion_text="text-only summary"),
+        ]
+    )
+    res = await LLMSummaryCompressor(
+        media, keep_recent_ratio=0.0, compaction_timeout=5.0
+    )(msgs)
+    assert [
+        "image_url" in str(c.kwargs["contexts"])
+        for c in media.text_chat.await_args_list
+    ] == [True, False]
+    assert any("text-only summary" in str(m.content) for m in res)

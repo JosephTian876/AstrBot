@@ -15,25 +15,26 @@ class _PerLoopSessionLockManager:
 
     @asynccontextmanager
     async def acquire_lock(self, session_id: str, timeout: float | None):
-        async with self._access_lock:
-            lock = self._locks[session_id]
-            self._lock_count[session_id] += 1
-
+        lock = self._locks[session_id]
+        self._lock_count[session_id] += 1
+        acquired = False
         try:
             try:
-                await asyncio.wait_for(lock.acquire(), timeout)
+                if timeout is None:
+                    acquired = await lock.acquire()
+                else:
+                    async with asyncio.timeout(timeout):
+                        acquired = await lock.acquire()
             except TimeoutError as exc:
                 raise TimeoutError("Session is busy. Please retry.") from exc
-            try:
-                yield
-            finally:
-                lock.release()
+            yield
         finally:
-            async with self._access_lock:
-                self._lock_count[session_id] -= 1
-                if self._lock_count[session_id] == 0:
-                    self._locks.pop(session_id, None)
-                    self._lock_count.pop(session_id, None)
+            if acquired:
+                lock.release()
+            self._lock_count[session_id] -= 1
+            if self._lock_count[session_id] <= 0:
+                self._locks.pop(session_id, None)
+                self._lock_count.pop(session_id, None)
 
 
 class SessionLockManager:

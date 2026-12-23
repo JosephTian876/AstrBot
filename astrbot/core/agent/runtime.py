@@ -195,6 +195,7 @@ class AgentTurn:
         self._stop_task: asyncio.Task[None] | None = None
         self._execution_started = False
         self._cancel_requested = False
+        self._started_at: float | None = None
 
     @property
     def done(self) -> bool:
@@ -205,6 +206,13 @@ class AgentTurn:
     def cancellation_requested(self) -> bool:
         """Whether the owner cancelled this turn, distinct from an agent stop."""
         return self._cancel_requested
+
+    @property
+    def elapsed_seconds(self) -> float:
+        """Monotonic seconds elapsed since this turn began executing."""
+        if self._started_at is None:
+            return 0.0
+        return max(0.0, monotonic() - self._started_at)
 
     def emit(self, payload: RuntimeEventPayload) -> None:
         """Publish a detached fact without giving observers execution ownership.
@@ -444,6 +452,7 @@ class AgentSession(ABC):
     """One runtime-owned conversation with a single serial execution chain."""
 
     runtime_name: str = "astrbot"
+    _LOCK_WAIT_WARN_SECONDS: float = 30.0
 
     def __init__(
         self, session_id: str, umo: str, *, runtime_name: str = "astrbot"
@@ -521,10 +530,33 @@ class AgentSession(ABC):
 
         async def execute() -> TurnResult:
             result = TurnResult(status=TurnStatus.CANCELLED, reason="cancelled")
+            wait_watcher: asyncio.Task[None] | None = None
             try:
+                if self._execution_lock.locked():
+                    wait_started = monotonic()
+
+                    async def _warn_slow_lock_wait() -> None:
+                        await asyncio.sleep(self._LOCK_WAIT_WARN_SECONDS)
+                        holder = self.active_turn
+                        logger.warning(
+                            "Agent turn %s has waited %.1fs for session %s "
+                            "execution lock (active_turn=%s, active_elapsed=%.1fs)",
+                            turn.id,
+                            monotonic() - wait_started,
+                            self.id,
+                            holder.id if holder is not None else "none",
+                            holder.elapsed_seconds if holder is not None else 0.0,
+                        )
+
+                    wait_watcher = asyncio.create_task(_warn_slow_lock_wait())
                 async with self._execution_lock:
+                    if wait_watcher is not None:
+                        wait_watcher.cancel()
+                        await asyncio.gather(wait_watcher, return_exceptions=True)
+                        wait_watcher = None
                     if self._closed or turn.cancellation_requested:
                         return result
+                    turn._started_at = monotonic()
                     self.active_turn = turn
                     turn.emit(TurnStarted())
                     async with self._execution_scope():
@@ -554,6 +586,9 @@ class AgentSession(ABC):
                     reason="error",
                 )
             finally:
+                if wait_watcher is not None:
+                    wait_watcher.cancel()
+                    await asyncio.gather(wait_watcher, return_exceptions=True)
                 if result.usage.source == "unknown":
                     for event in reversed(turn._events):
                         if isinstance(event, RuntimeEvent) and isinstance(
