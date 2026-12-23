@@ -696,10 +696,26 @@ class ConversationStore:
         """
         async with self.db.get_db(consistent_read=True) as session:
             token_usage = col(ConversationEvent.payload)["token_usage"].as_integer()
+            rebase_event = aliased(ConversationEvent)
+            latest_rebase_seq = func.coalesce(
+                select(rebase_event.seq)
+                .where(
+                    rebase_event.conversation_ref == ConversationV3.id,
+                    rebase_event.type == "context.rebased",
+                    func.coalesce(col(rebase_event.payload)["reason"].as_string(), "")
+                    != "migration",
+                )
+                .order_by(col(rebase_event.seq).desc())
+                .limit(1)
+                .correlate(ConversationV3)
+                .scalar_subquery(),
+                0,
+            )
             latest_usage = (
                 select(token_usage)
                 .where(
                     ConversationEvent.conversation_ref == ConversationV3.id,
+                    ConversationEvent.seq > latest_rebase_seq,
                     token_usage.is_not(None),
                 )
                 .order_by(col(ConversationEvent.seq).desc())
@@ -810,10 +826,26 @@ class ConversationStore:
             json.dumps([conv.id for conv in conversations])
         ).table_valued("value")
         token_usage = col(ConversationEvent.payload)["token_usage"].as_integer()
+        rebase_event = aliased(ConversationEvent)
+        latest_rebase_seq = func.coalesce(
+            select(rebase_event.seq)
+            .where(
+                rebase_event.conversation_ref == conversation_ids.c.value,
+                rebase_event.type == "context.rebased",
+                func.coalesce(col(rebase_event.payload)["reason"].as_string(), "")
+                != "migration",
+            )
+            .order_by(col(rebase_event.seq).desc())
+            .limit(1)
+            .correlate(conversation_ids)
+            .scalar_subquery(),
+            0,
+        )
         usage_query = (
             select(token_usage)
             .where(
                 ConversationEvent.conversation_ref == conversation_ids.c.value,
+                ConversationEvent.seq > latest_rebase_seq,
                 token_usage.is_not(None),
             )
             .order_by(col(ConversationEvent.seq).desc())
@@ -1195,7 +1227,12 @@ class ConversationStore:
                 _, history_drafts = reconcile_history(
                     snapshot.entries, history, reason=reason, origin=origin
                 )
-                drafts.extend(history_drafts)
+                if history_drafts:
+                    drafts = [*history_drafts, *drafts]
+                    draft_sizes = [
+                        len(json.dumps(draft, allow_nan=False))
+                        for draft in history_drafts
+                    ] + draft_sizes
             committed = []
             # Validate against earlier batch events without flushing each row.
             metadata_changes: dict[str, str | None] = {}

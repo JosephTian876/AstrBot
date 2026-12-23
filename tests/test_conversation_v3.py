@@ -298,3 +298,69 @@ async def test_compaction_rebase_keeps_newest_duplicate_identities(database):
     assert after.messages == compacted
     assert after.entries[0] == before.entries[0]
     assert after.entries[3:] == before.entries[4:]
+
+
+@pytest.mark.asyncio
+async def test_read_for_execution_ignores_stale_token_usage_before_rebase(database):
+    store = database.conversation_store
+    conv = await store.create(
+        umo="umo-stale-usage",
+        platform_id="p",
+        content=[
+            {"role": "user", "content": "old question"},
+            {"role": "assistant", "content": "old answer"},
+        ],
+    )
+    await store.append(
+        conv.conversation_id,
+        [
+            {
+                "type": "conversation.updated",
+                "payload": {"changes": {}, "token_usage": 180000},
+            }
+        ],
+    )
+    loaded = await store.read_for_execution(conv.conversation_id)
+    assert loaded is not None and loaded[0].token_usage == 180000
+
+    # Compaction rebases context; a failed/aborted turn or metadata-only update
+    # without a new token_usage must not resurrect the pre-rebase 180k count.
+    writer = ConversationEventWriter(store, loaded[1])
+    writer.stage_history(
+        [
+            {"role": "user", "content": "summary"},
+            {"role": "assistant", "content": "ack"},
+        ],
+        reason="compaction",
+        origin="system",
+    )
+    await writer.flush()
+    await store.append(
+        conv.conversation_id,
+        [
+            {
+                "type": "conversation.updated",
+                "payload": {"changes": {"title": "compacted"}},
+            }
+        ],
+    )
+
+    after_rebase = await store.read_for_execution(conv.conversation_id)
+    assert after_rebase is not None and after_rebase[0].token_usage == 0
+    batch_read = await database.get_conversation_by_id(conv.conversation_id)
+    assert batch_read is not None and batch_read.token_usage == 0
+
+    await database.update_conversation(
+        conv.conversation_id,
+        content=[{"role": "user", "content": "fresh"}],
+        token_usage=12000,
+    )
+    after_update = await store.read_for_execution(conv.conversation_id)
+    assert after_update is not None and after_update[0].token_usage == 12000
+
+    await database.update_conversation(
+        conv.conversation_id,
+        content=[{"role": "user", "content": "reset"}],
+    )
+    after_reset = await store.read_for_execution(conv.conversation_id)
+    assert after_reset is not None and after_reset[0].token_usage == 0
