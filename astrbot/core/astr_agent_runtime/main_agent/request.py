@@ -22,7 +22,14 @@ from astrbot.core.agent_input import (
 )
 from astrbot.core.db.po import ConversationRead
 from astrbot.core.llm_error_messages import LLM_ERROR_MESSAGE_EXTRA_KEY
-from astrbot.core.message.components import File, Image, Record, Reply, Video
+from astrbot.core.message.components import (
+    MAX_AUTO_DOWNLOAD_FILE_BYTES,
+    File,
+    Image,
+    Record,
+    Reply,
+    Video,
+)
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.provider import Provider
@@ -37,6 +44,49 @@ from astrbot.core.utils.quoted_message_parser import extract_quoted_message_imag
 from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
 
 from .config import MainAgentBuildConfig
+
+
+async def _append_file_attachment(
+    event: AstrMessageEvent,
+    req: ProviderRequest,
+    comp: File,
+    *,
+    quoted: bool = False,
+) -> None:
+    """Resolve a File attachment into user text, degrading cleanly on errors."""
+    file_name = comp.name or "file"
+    scope = " in quoted message" if quoted else ""
+    try:
+        file_path = await comp.get_file(max_bytes=MAX_AUTO_DOWNLOAD_FILE_BYTES)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "File attachment%s %s is unavailable (%s).",
+            scope,
+            file_name,
+            type(exc).__name__,
+        )
+        file_path = ""
+    if not file_path:
+        file_size = getattr(comp, "file_size", None)
+        exceeded = getattr(comp, "_exceeded_max_bytes", None)
+        if isinstance(file_size, int) and file_size > MAX_AUTO_DOWNLOAD_FILE_BYTES:
+            size_mb = file_size / (1024 * 1024)
+            text = f"[File Attachment{scope}: name {file_name}, size {size_mb:.1f} MB (too large to preload)]"
+        elif isinstance(exceeded, int) and exceeded >= MAX_AUTO_DOWNLOAD_FILE_BYTES:
+            limit_mb = MAX_AUTO_DOWNLOAD_FILE_BYTES / (1024 * 1024)
+            text = f"[File Attachment{scope}: name {file_name}, size >{limit_mb:.0f} MB (too large to preload)]"
+        else:
+            text = f"[File Attachment{scope} unavailable: name {file_name}]"
+        req.extra_user_content_parts.append(TextPart(text=text))
+        return
+    if getattr(comp, "_is_temp_download", False) is True:
+        event.track_temporary_local_file(file_path)
+    resolved_name = comp.name or Path(file_path).name
+    req.extra_user_content_parts.append(
+        TextPart(
+            text=f"[File Attachment{scope}: name {resolved_name}, path {file_path}]"
+        )
+    )
 
 
 async def collect_initial_request(
@@ -150,13 +200,7 @@ async def collect_initial_request(
                     req.audio_urls.append(audio_path)
                     media.append_audio_attachment(req, audio_path)
                 elif isinstance(comp, File):
-                    file_path = await comp.get_file()
-                    file_name = comp.name or Path(file_path).name
-                    req.extra_user_content_parts.append(
-                        TextPart(
-                            text=f"[File Attachment: name {file_name}, path {file_path}]"
-                        )
-                    )
+                    await _append_file_attachment(event, req, comp)
                 elif isinstance(comp, Video):
                     await media.append_video_attachment(req, comp)
             # quoted message attachments
@@ -217,15 +261,8 @@ async def collect_initial_request(
                             req.audio_urls.append(audio_path)
                             media.append_quoted_audio_attachment(req, audio_path)
                         elif isinstance(reply_comp, File):
-                            file_path = await reply_comp.get_file()
-                            file_name = reply_comp.name or Path(file_path).name
-                            req.extra_user_content_parts.append(
-                                TextPart(
-                                    text=(
-                                        f"[File Attachment in quoted message: "
-                                        f"name {file_name}, path {file_path}]"
-                                    )
-                                )
+                            await _append_file_attachment(
+                                event, req, reply_comp, quoted=True
                             )
                         elif isinstance(reply_comp, Video):
                             await media.append_video_attachment(

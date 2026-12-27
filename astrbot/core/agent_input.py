@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Protocol
 
 from astrbot.core import logger
 from astrbot.core.agent.message import TextPart
-from astrbot.core.message.components import File, Image, Reply
+from astrbot.core.message.components import (
+    MAX_AUTO_DOWNLOAD_FILE_BYTES,
+    File,
+    Image,
+    Reply,
+)
 from astrbot.core.message.mention_render import supplement_mention_display
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -123,6 +128,22 @@ def append_system_reminders(
         req.extra_user_content_parts.append(TextPart(text=system_content))
 
 
+async def _resolve_file_attachment(event: AstrMessageEvent, comp: File) -> str:
+    """Resolve a File component safely and track newly downloaded temp files."""
+    try:
+        path = await comp.get_file(max_bytes=MAX_AUTO_DOWNLOAD_FILE_BYTES)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "File attachment %s is unavailable (%s).",
+            comp.name or "file",
+            type(exc).__name__,
+        )
+        return ""
+    if path and getattr(comp, "_is_temp_download", False) is True:
+        event.track_temporary_local_file(path)
+    return path
+
+
 async def _apply_file_extract(
     event: AstrMessageEvent,
     req: ProviderRequest,
@@ -132,13 +153,15 @@ async def _apply_file_extract(
     file_names = []
     for comp in event.message_obj.message:
         if isinstance(comp, File):
-            file_paths.append(await comp.get_file())
-            file_names.append(comp.name)
+            if path := await _resolve_file_attachment(event, comp):
+                file_paths.append(path)
+                file_names.append(comp.name)
         elif isinstance(comp, Reply) and comp.chain:
             for reply_comp in comp.chain:
                 if isinstance(reply_comp, File):
-                    file_paths.append(await reply_comp.get_file())
-                    file_names.append(reply_comp.name)
+                    if path := await _resolve_file_attachment(event, reply_comp):
+                        file_paths.append(path)
+                        file_names.append(reply_comp.name)
     if not file_paths:
         return
     if not req.prompt:
@@ -461,7 +484,7 @@ async def prepare_agent_input(
     # Native chat still collects quotes and adapter-specific media from the event.
     for component in event.message_obj.message:
         if isinstance(component, File):
-            path = await component.get_file()
+            path = await _resolve_file_attachment(event, component)
             if from_event and request is None and path:
                 content.append(FileInput(path=path, text=component.name))
         elif isinstance(component, Image) and from_event and request is None:
@@ -476,7 +499,7 @@ async def prepare_agent_input(
         elif isinstance(component, Reply) and component.chain:
             for quoted in component.chain:
                 if isinstance(quoted, File):
-                    await quoted.get_file()
+                    await _resolve_file_attachment(event, quoted)
     if from_event and request is not None:
         for source in normalize_and_dedupe_strings(request.image_urls or []):
             content.append(ImageInput(url=source))

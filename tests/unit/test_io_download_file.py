@@ -14,9 +14,19 @@ class _FakeContent:
 
 
 class _FakeResponse:
-    def __init__(self, *, status: int, chunks: list[bytes]):
+    def __init__(
+        self,
+        *,
+        status: int,
+        chunks: list[bytes],
+        headers: dict[str, str] | None = None,
+    ):
         self.status = status
-        self.headers = {"content-length": str(sum(len(chunk) for chunk in chunks))}
+        self.headers = (
+            {"content-length": str(sum(len(chunk) for chunk in chunks))}
+            if headers is None
+            else headers
+        )
         self.content = _FakeContent(chunks)
 
     async def __aenter__(self):
@@ -68,9 +78,7 @@ async def test_download_file_rejects_non_200_response(
     if ssl_fallback:
         _patch_download_sessions(monkeypatch, [FakeSSLError(), response])
         monkeypatch.setattr(io.aiohttp, "ClientConnectorSSLError", FakeSSLError)
-        monkeypatch.setattr(
-            io.aiohttp, "ClientConnectorCertificateError", FakeSSLError
-        )
+        monkeypatch.setattr(io.aiohttp, "ClientConnectorCertificateError", FakeSSLError)
     else:
         _patch_download_session(monkeypatch, response)
 
@@ -91,3 +99,35 @@ async def test_download_file_writes_successful_response(monkeypatch, tmp_path):
     await io.download_file("https://example.test/ok.bin", str(target_path))
 
     assert target_path.read_bytes() == b"hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_content_length", [True, False])
+@pytest.mark.parametrize("ssl_fallback", [False, True])
+async def test_download_file_enforces_max_bytes(
+    monkeypatch, tmp_path, with_content_length, ssl_fallback
+):
+    class FakeSSLError(Exception):
+        pass
+
+    target_path = tmp_path / "oversized.bin"
+    response = _FakeResponse(
+        status=200,
+        chunks=[b"1234", b"5678", b"901"],
+        headers=None if with_content_length else {},
+    )
+    if ssl_fallback:
+        _patch_download_sessions(monkeypatch, [FakeSSLError(), response])
+        monkeypatch.setattr(io.aiohttp, "ClientConnectorSSLError", FakeSSLError)
+        monkeypatch.setattr(io.aiohttp, "ClientConnectorCertificateError", FakeSSLError)
+    else:
+        _patch_download_session(monkeypatch, response)
+
+    with pytest.raises(io.DownloadFileTooLargeError) as exc_info:
+        await io.download_file(
+            "https://example.test/oversized.bin", str(target_path), max_bytes=5
+        )
+
+    assert exc_info.value.max_bytes == 5
+    assert exc_info.value.actual_bytes == (11 if with_content_length else None)
+    assert not target_path.exists()

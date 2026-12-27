@@ -133,3 +133,137 @@ async def test_at_segment_preserved_when_group_member_lookup_fails():
     )
     with pytest.raises(asyncio.CancelledError):
         await adapter._convert_handle_message_event(event)
+
+
+@pytest.mark.asyncio
+async def test_file_metadata_parsing_and_lazy_url_refresher():
+    def _file(data: dict) -> dict:
+        return {"type": "file", "data": data}
+
+    group_event = Event.from_payload(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "self_id": 123,
+            "user_id": 456,
+            "group_id": 789,
+            "sender": {"user_id": 456, "nickname": "Tester"},
+            "message_id": 10,
+            "message": [
+                _file(
+                    {
+                        "url": "https://example.com/a",
+                        "file_name": "a.bin",
+                        "file_id": "f1",
+                        "file_size": "",
+                        "size": "2048",
+                        "busid": "102",
+                    }
+                ),
+                _file(
+                    {
+                        "url": "https://example.com/b",
+                        "name": "b.bin",
+                        "id": "f2",
+                        "file_size": None,
+                        "size": 4096,
+                        "busid": True,
+                    }
+                ),
+                _file(
+                    {
+                        "url": "https://example.com/c",
+                        "file": "c.bin",
+                        "file_size": True,
+                        "size": False,
+                    }
+                ),
+                _file({"id": "nap-id", "file": "nap.pdf"}),
+            ],
+        }
+    )
+    adapter = AiocqhttpAdapter.__new__(AiocqhttpAdapter)
+    adapter.bot = SimpleNamespace(
+        call_action=AsyncMock(
+            side_effect=[
+                {"url": "https://example.com/nap", "file_name": "nap.pdf"},
+                {"url": "https://example.com/a-fresh"},
+                {"url": "https://example.com/b-fresh"},
+            ]
+        )
+    )
+    res = await adapter._convert_handle_message_event(group_event)
+    files = [part for part in res.message if isinstance(part, File)]
+    assert [(f.name, f.file_id, f.file_size) for f in files] == [
+        ("a.bin", "f1", 2048),
+        ("b.bin", "f2", 4096),
+        ("c.bin", None, None),
+        ("nap.pdf", "nap-id", None),
+    ]
+    assert files[2]._url_refresher is None
+    assert await files[0]._url_refresher() == "https://example.com/a-fresh"
+    assert await files[1]._url_refresher() == "https://example.com/b-fresh"
+    adapter.bot.call_action.assert_has_awaits(
+        [
+            call(
+                action="get_group_file_url", file_id="nap-id", self_id=123, group_id=789
+            ),
+            call(
+                action="get_group_file_url",
+                file_id="f1",
+                self_id=123,
+                group_id=789,
+                busid=102,
+            ),
+            call(action="get_group_file_url", file_id="f2", self_id=123, group_id=789),
+        ]
+    )
+
+    private_reply_event = Event.from_payload(
+        {
+            "post_type": "message",
+            "message_type": "private",
+            "self_id": 123,
+            "user_id": 456,
+            "sender": {"user_id": 456, "nickname": "Peer"},
+            "message_id": 20,
+            "message": [{"type": "reply", "data": {"id": "19"}}],
+        }
+    )
+
+    async def fake_private_action(*, action, **kwargs):
+        if action == "get_msg":
+            return {
+                "message_type": "private",
+                "self_id": 123,
+                "user_id": 123,
+                "sender": {"user_id": 123, "nickname": "Bot"},
+                "message_id": 19,
+                "time": 1,
+                "message": [
+                    _file(
+                        {
+                            "url": "https://example.com/q",
+                            "file_name": "q.mp3",
+                            "file_id": "qf1",
+                            "file_hash": "h1",
+                        }
+                    )
+                ],
+            }
+        assert action == "get_private_file_url"
+        assert kwargs == {
+            "file_id": "qf1",
+            "self_id": 123,
+            "file_hash": "h1",
+            "user_id": 456,
+        }
+        return {"url": "https://example.com/q-fresh"}
+
+    adapter.bot = SimpleNamespace(
+        call_action=AsyncMock(side_effect=fake_private_action)
+    )
+    priv_res = await adapter._convert_handle_message_event(private_reply_event)
+    quoted_file = priv_res.message[0].chain[0]
+    assert isinstance(quoted_file, File)
+    assert await quoted_file._url_refresher() == "https://example.com/q-fresh"

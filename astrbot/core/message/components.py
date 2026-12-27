@@ -28,6 +28,7 @@ import os
 import sys
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from enum import Enum
 from pathlib import Path, PurePosixPath
 from threading import Lock
@@ -59,7 +60,11 @@ else:
 
 from astrbot.core import file_token_service, logger
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
-from astrbot.core.utils.io import download_file
+from astrbot.core.utils.io import (
+    DownloadFileHTTPError,
+    DownloadFileTooLargeError,
+    download_file,
+)
 from astrbot.core.utils.media_utils import MediaResolver, file_uri_to_path, is_file_uri
 
 
@@ -959,6 +964,10 @@ def _sanitize_file_component_name(name: str | None) -> str:
     return basename
 
 
+MAX_AUTO_DOWNLOAD_FILE_BYTES = 50 * 1024 * 1024
+_REFRESHABLE_DOWNLOAD_HTTP_STATUSES = frozenset({401, 403, 404, 410})
+
+
 class File(BaseMessageComponent):
     """文件消息段"""
 
@@ -966,10 +975,43 @@ class File(BaseMessageComponent):
     name: str | None = ""  # 名字
     file_: str | None = ""  # 本地路径
     url: str | None = ""  # url
+    file_id: str | None = None
+    file_size: int | None = None
+    _url_refresher: Callable[[], Awaitable[str | None]] | None = PrivateAttr(
+        default=None
+    )
+    _is_temp_download: bool = PrivateAttr(default=False)
+    _download_failed_url: str | None = PrivateAttr(default=None)
+    _exceeded_max_bytes: int | None = PrivateAttr(default=None)
 
-    def __init__(self, name: str, file: str = "", url: str = "") -> None:
+    def __init__(
+        self,
+        name: str,
+        file: str = "",
+        url: str = "",
+        *,
+        file_id: str | None = None,
+        file_size: int | None = None,
+        url_refresher: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> None:
         """文件消息段。"""
-        super().__init__(name=name, file_=file, url=url)
+        super().__init__(
+            name=name,
+            file_=file,
+            url=url,
+            file_id=file_id or None,
+            file_size=file_size,
+        )
+        self._url_refresher = url_refresher
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        if isinstance(priv := state.get("__private_attribute_values__"), dict):
+            state = {
+                **state,
+                "__private_attribute_values__": {**priv, "_url_refresher": None},
+            }
+        return state
 
     @staticmethod
     def fromURL(url: str, name: str = "") -> "File":
@@ -1058,12 +1100,15 @@ class File(BaseMessageComponent):
         else:
             self.file_ = value
 
-    async def get_file(self, allow_return_url: bool = False) -> str:
+    async def get_file(
+        self, allow_return_url: bool = False, *, max_bytes: int | None = None
+    ) -> str:
         """异步获取文件。请注意在使用后清理下载的文件, 以免占用过多空间
 
         Args:
             allow_return_url: 是否允许以文件 http 下载链接的形式返回，这允许您自行控制是否需要下载文件。
             注意，如果为 True，也可能返回文件路径。
+            max_bytes: Optional byte limit for eager downloads when ``file_size`` is known.
         Returns:
             str: 文件路径或者 http 下载链接
 
@@ -1078,19 +1123,38 @@ class File(BaseMessageComponent):
 
             if os.path.exists(path):
                 return os.path.abspath(path)
+            self.file_ = ""
 
         if self.url:
-            await self._download_file()
+            if self._download_failed_url == self.url:
+                return ""
+            if max_bytes is not None and (
+                (isinstance(self.file_size, int) and self.file_size > max_bytes)
+                or (
+                    self._exceeded_max_bytes is not None
+                    and max_bytes <= self._exceeded_max_bytes
+                )
+            ):
+                logger.warning(
+                    "Skipping eager download for %s (exceeds %d bytes).",
+                    self.name or "file",
+                    max_bytes,
+                )
+                return ""
+            await self._download_file(max_bytes=max_bytes)
             if self.file_:
-                path = self.file_
-                if is_file_uri(path):
-                    path = file_uri_to_path(path)
-                return os.path.abspath(path)
+                path = (
+                    file_uri_to_path(self.file_)
+                    if is_file_uri(self.file_)
+                    else self.file_
+                )
+                if os.path.exists(path):
+                    return os.path.abspath(path)
 
         return ""
 
-    async def _download_file(self) -> None:
-        """下载文件"""
+    async def _download_file(self, *, max_bytes: int | None = None) -> None:
+        """Download the remote file into temp storage, refreshing expired URLs once."""
         if not self.url:
             raise ValueError("Download failed: No URL provided in File component.")
         download_dir = Path(get_astrbot_temp_path())
@@ -1103,8 +1167,64 @@ class File(BaseMessageComponent):
         else:
             filename = f"fileseg_{uuid.uuid4().hex}"
         file_path = download_dir / filename
-        await download_file(self.url, str(file_path))
+
+        async def _run_download(target_url: str) -> None:
+            if max_bytes is not None:
+                await download_file(target_url, str(file_path), max_bytes=max_bytes)
+            else:
+                await download_file(target_url, str(file_path))
+
+        try:
+            try:
+                await _run_download(self.url)
+            except DownloadFileHTTPError as exc:
+                refresher = self._url_refresher
+                if (
+                    exc.status_code not in _REFRESHABLE_DOWNLOAD_HTTP_STATUSES
+                    or not refresher
+                ):
+                    raise
+                try:
+                    refreshed = await refresher()
+                except Exception as refresh_exc:  # noqa: BLE001
+                    logger.warning(
+                        "URL refresh failed for %s: %s",
+                        self.name or "file",
+                        refresh_exc,
+                    )
+                    raise exc from refresh_exc
+                is_new_http = (
+                    isinstance(refreshed, str)
+                    and refreshed.startswith(("http://", "https://"))
+                    and refreshed != self.url
+                )
+                if not is_new_http:
+                    raise
+                self.url = refreshed
+                await _run_download(self.url)
+        except DownloadFileTooLargeError as exc:
+            file_path.unlink(missing_ok=True)
+            if exc.actual_bytes is not None:
+                self.file_size = max(self.file_size or 0, exc.actual_bytes)
+            self._exceeded_max_bytes = max(self._exceeded_max_bytes or 0, exc.max_bytes)
+            logger.warning(
+                "Skipping eager download for %s (exceeded %d bytes).",
+                self.name or "file",
+                exc.max_bytes,
+            )
+            return
+        except Exception:
+            self._download_failed_url = self.url
+            file_path.unlink(missing_ok=True)
+            raise
+
+        self._download_failed_url = None
         self.file_ = str(file_path.resolve())
+        self._is_temp_download = True
+        from astrbot.core.platform.astr_message_event import current_message_event
+
+        if (event := current_message_event.get()) is not None:
+            event.track_temporary_local_file(self.file_)
 
     async def register_to_file_service(self) -> str:
         """将文件注册到文件服务。

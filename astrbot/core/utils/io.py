@@ -181,6 +181,44 @@ async def _emit_download_progress(progress_callback, payload: dict) -> None:
 class DownloadFileHTTPError(RuntimeError):
     """Raised when a file download returns an unsuccessful HTTP status."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class DownloadFileTooLargeError(RuntimeError):
+    """Raised when a remote file download exceeds the configured byte cap."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        max_bytes: int,
+        actual_bytes: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.max_bytes = max_bytes
+        self.actual_bytes = actual_bytes
+
+
+def _parse_content_length(resp) -> int:
+    try:
+        return max(0, int(resp.headers.get("content-length", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _check_content_length(resp, url: str, max_bytes: int | None) -> int:
+    total_size = _parse_content_length(resp)
+    if max_bytes is not None and total_size > max_bytes:
+        raise DownloadFileTooLargeError(
+            f"File download from {_safe_url_for_log(url)} exceeds {max_bytes} bytes "
+            f"({total_size} bytes)",
+            max_bytes=max_bytes,
+            actual_bytes=total_size,
+        )
+    return total_size
+
 
 def _raise_for_download_status(resp, url: str) -> None:
     if resp.status == 200:
@@ -192,7 +230,8 @@ def _raise_for_download_status(resp, url: str) -> None:
     )
     raise DownloadFileHTTPError(
         "Failed to download file from "
-        f"{_safe_url_for_log(url)}. HTTP status code: {resp.status}"
+        f"{_safe_url_for_log(url)}. HTTP status code: {resp.status}",
+        status_code=resp.status,
     )
 
 
@@ -203,6 +242,7 @@ async def _download_response_to_file(
     show_progress: bool,
     progress_callback,
     show_downloading_label: bool = True,
+    max_bytes: int | None = None,
 ) -> None:
     """Write a successful download response to a local file.
 
@@ -213,10 +253,11 @@ async def _download_response_to_file(
         show_progress: Whether to print progress to stdout.
         progress_callback: Optional callback for progress payloads.
         show_downloading_label: Whether to use the standard download heading.
+        max_bytes: Optional maximum number of bytes allowed to be written.
 
     """
 
-    total_size = int(resp.headers.get("content-length", 0))
+    total_size = _check_content_length(resp, url, max_bytes)
     downloaded_size = 0
     start_time = time.time()
     if show_progress:
@@ -241,8 +282,14 @@ async def _download_response_to_file(
         chunk = await resp.content.read(8192)
         if not chunk:
             break
-        file_obj.write(chunk)
         downloaded_size += len(chunk)
+        if max_bytes is not None and downloaded_size > max_bytes:
+            raise DownloadFileTooLargeError(
+                f"File download from {_safe_url_for_log(url)} exceeds {max_bytes} bytes",
+                max_bytes=max_bytes,
+                actual_bytes=total_size if total_size > max_bytes else None,
+            )
+        file_obj.write(chunk)
         elapsed_time = time.time() - start_time if time.time() - start_time > 0 else 1
         speed = downloaded_size / 1024 / elapsed_time  # KB/s
         percent = downloaded_size / total_size if total_size > 0 else 0
@@ -273,12 +320,41 @@ async def _download_response_to_file(
     )
 
 
+async def _write_download_response(
+    resp,
+    path: str,
+    url: str,
+    show_progress: bool,
+    progress_callback,
+    *,
+    show_downloading_label: bool = True,
+    max_bytes: int | None = None,
+) -> None:
+    _raise_for_download_status(resp, url)
+    _check_content_length(resp, url, max_bytes)
+    try:
+        with open(path, "wb") as f:
+            await _download_response_to_file(
+                resp,
+                f,
+                url,
+                show_progress,
+                progress_callback,
+                show_downloading_label=show_downloading_label,
+                max_bytes=max_bytes,
+            )
+    except DownloadFileTooLargeError:
+        Path(path).unlink(missing_ok=True)
+        raise
+
+
 async def download_file(
     url: str,
     path: str,
     show_progress: bool = False,
     progress_callback=None,
     allow_insecure_ssl_fallback: bool = True,
+    max_bytes: int | None = None,
 ) -> None:
     """Download a remote file to a local path.
 
@@ -289,6 +365,7 @@ async def download_file(
         progress_callback: Optional callback for progress payloads.
         allow_insecure_ssl_fallback: Whether certificate failures may retry with
             TLS certificate verification disabled.
+        max_bytes: Optional maximum number of bytes allowed to download.
 
     Returns:
         None.
@@ -304,15 +381,14 @@ async def download_file(
             connector=connector,
         ) as session:
             async with session.get(url, timeout=1800) as resp:
-                _raise_for_download_status(resp, url)
-                with open(path, "wb") as f:
-                    await _download_response_to_file(
-                        resp,
-                        f,
-                        url,
-                        show_progress,
-                        progress_callback,
-                    )
+                await _write_download_response(
+                    resp,
+                    path,
+                    url,
+                    show_progress,
+                    progress_callback,
+                    max_bytes=max_bytes,
+                )
     except (aiohttp.ClientConnectorSSLError, aiohttp.ClientConnectorCertificateError):
         if not allow_insecure_ssl_fallback:
             raise
@@ -332,16 +408,15 @@ async def download_file(
         ssl_context.verify_mode = ssl.CERT_NONE
         async with aiohttp.ClientSession() as session:
             async with session.get(url, ssl=ssl_context, timeout=120) as resp:
-                _raise_for_download_status(resp, url)
-                with open(path, "wb") as f:
-                    await _download_response_to_file(
-                        resp,
-                        f,
-                        url,
-                        show_progress,
-                        progress_callback,
-                        show_downloading_label=False,
-                    )
+                await _write_download_response(
+                    resp,
+                    path,
+                    url,
+                    show_progress,
+                    progress_callback,
+                    show_downloading_label=False,
+                    max_bytes=max_bytes,
+                )
     if show_progress:
         print()
 

@@ -1,7 +1,7 @@
 """Route registered AI input to its runtime and present the resulting turn."""
 
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from copy import deepcopy
 from functools import partial
 
@@ -17,6 +17,7 @@ from astrbot.core.agent_output_content import chain_from_content
 from astrbot.core.llm_error_messages import (
     LLM_ERROR_CODE_EXTRA_KEY,
     LLM_ERROR_MESSAGE_EXTRA_KEY,
+    LLM_ERROR_MESSAGES,
 )
 from astrbot.core.message.components import File, Image, Json, Record, Reply, Video
 from astrbot.core.message.message_event_result import (
@@ -25,7 +26,9 @@ from astrbot.core.message.message_event_result import (
     ResultContentType,
 )
 from astrbot.core.persona_error_reply import (
+    PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY,
     extract_persona_custom_error_message_from_event,
+    resolve_persona_custom_error_message,
 )
 from astrbot.core.pipeline.stage import Stage
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
@@ -260,11 +263,60 @@ class InternalAgentSubStage(Stage):
             if is_wakeup:
                 raise
             logger.exception("Error occurred while processing agent request")
-            error = (
-                extract_persona_custom_error_message_from_event(event)
-                or event.get_extra(LLM_ERROR_MESSAGE_EXTRA_KEY)
-                or f"Error occurred while processing agent request: {exc}"
-            )
+            custom_error = extract_persona_custom_error_message_from_event(event)
+            extras = event.get_extra()
+            if not custom_error and not (
+                isinstance(extras, dict)
+                and PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY in extras
+            ):
+                try:
+                    custom_error = await resolve_persona_custom_error_message(
+                        event=event,
+                        persona_manager=self.ctx.plugin_manager.context.persona_manager,
+                    )
+                except Exception as resolve_exc:
+                    logger.debug(
+                        "Failed to resolve persona custom error message: %s",
+                        resolve_exc,
+                    )
+            error = custom_error or event.get_extra(LLM_ERROR_MESSAGE_EXTRA_KEY)
+            if not error:
+                if event.get_platform_name() == "webchat":
+                    error = f"Error occurred while processing agent request: {exc}"
+                else:
+                    raw_locale = event.get_extra("locale")
+                    if isinstance(raw_locale, str) and raw_locale in LLM_ERROR_MESSAGES:
+                        locale = raw_locale
+                    else:
+                        cfg = self.ctx.astrbot_config
+                        try:
+                            umo_cfg = self.ctx.plugin_manager.context.get_config(
+                                umo=event.unified_msg_origin
+                            )
+                            if isinstance(umo_cfg, Mapping):
+                                cfg = umo_cfg
+                        except Exception:  # noqa: BLE001
+                            pass
+                        ps = (
+                            cfg.get("platform_settings")
+                            if isinstance(cfg, Mapping)
+                            else None
+                        )
+                        cfg_locale = (
+                            ps.get("locale") if isinstance(ps, Mapping) else None
+                        )
+                        locale = (
+                            cfg_locale
+                            if isinstance(cfg_locale, str)
+                            and cfg_locale in LLM_ERROR_MESSAGES
+                            else "zh-CN"
+                        )
+                    messages = LLM_ERROR_MESSAGES.get(
+                        locale, LLM_ERROR_MESSAGES["zh-CN"]
+                    )
+                    error = messages["requestFailed"].format(
+                        detail=messages["unknownError"]
+                    )
             if event.get_platform_name() == "webchat":
                 await event.send(
                     MessageChain(

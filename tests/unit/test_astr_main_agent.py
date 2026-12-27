@@ -3785,3 +3785,180 @@ async def test_wakeup_collects_current_conversation_without_an_explicit_request(
     assert request.session_id == event.unified_msg_origin
     manager.get_curr_conversation_id.assert_awaited_once_with(event.unified_msg_origin)
     manager.db.get_conversation_by_id.assert_awaited_once_with("conversation")
+
+
+@pytest.mark.asyncio
+async def test_file_attachment_degradation_memoization_and_temp_tracking(
+    monkeypatch, tmp_path, mock_event, mock_context
+):
+    from astrbot.core.message import components as comp_mod
+    from astrbot.core.utils.io import DownloadFileHTTPError, DownloadFileTooLargeError
+
+    dl_calls: list[str] = []
+
+    async def fake_download(
+        url: str, path: str, *, max_bytes: int | None = None
+    ) -> None:
+        dl_calls.append(url)
+        if "broken" in url:
+            raise DownloadFileHTTPError("HTTP 403", status_code=403)
+        if "stream" in url and max_bytes is not None:
+            raise DownloadFileTooLargeError("too large", max_bytes=max_bytes)
+        Path(path).write_bytes(b"ok")
+
+    monkeypatch.setattr(comp_mod, "download_file", fake_download)
+    monkeypatch.setattr(comp_mod, "get_astrbot_temp_path", lambda: str(tmp_path))
+
+    broken = File(name="broken.bin", url="https://example.test/broken")
+    stream_big = File(name="stream.bin", url="https://example.test/stream")
+    ok_file = File(name="ok.txt", url="https://example.test/ok")
+    quoted_huge = File(
+        name="huge.zip",
+        url="https://example.test/huge",
+        file_size=60 * 1024 * 1024,
+    )
+    mock_event.message_obj.message = [
+        Plain(text="check files"),
+        broken,
+        stream_big,
+        ok_file,
+        Reply(id="r1", sender_nickname="Bob", chain=[quoted_huge]),
+    ]
+    mock_event.message_str = "check files"
+    mock_event.is_stopped.return_value = False
+    mock_event.get_sender_id.return_value = "user123"
+    mock_event.is_admin.return_value = False
+    mock_context.get_config.return_value = {"provider_settings": {"enable": True}}
+
+    with (
+        patch(
+            "astrbot.core.pipeline.context_utils.call_event_hook",
+            AsyncMock(return_value=False),
+        ),
+        patch.object(core_input, "collect_plugin_capabilities", return_value=([], [])),
+    ):
+        agent_in = await core_input.prepare_agent_input(mock_context, mock_event)
+    assert agent_in is not None
+
+    req, _ = await request_build.collect_initial_request(
+        mock_event,
+        mock_context,
+        ama.MainAgentBuildConfig(tool_call_timeout=60),
+    )
+    assert req is not None
+    texts = [part.text for part in req.extra_user_content_parts]
+    assert "[File Attachment unavailable: name broken.bin]" in texts
+    assert (
+        "[File Attachment: name stream.bin, size >50 MB (too large to preload)]"
+        in texts
+    )
+    assert any(t.startswith("[File Attachment: name ok.txt, path ") for t in texts)
+    assert (
+        "[File Attachment in quoted message: name huge.zip, size 60.0 MB (too large to preload)]"
+        in texts
+    )
+    assert dl_calls == [
+        "https://example.test/broken",
+        "https://example.test/stream",
+        "https://example.test/ok",
+    ]
+    mock_event.track_temporary_local_file.assert_called_with(ok_file.file_)
+
+
+@pytest.mark.asyncio
+async def test_internal_agent_sub_stage_persona_error_and_safe_fallback(monkeypatch):
+    from astrbot.core.persona_error_reply import PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY
+    from astrbot.core.pipeline.process_stage.method.agent_sub_stages import (
+        internal as internal_stage,
+    )
+
+    stage = internal_stage.InternalAgentSubStage()
+
+    def _make_stage_and_event(
+        *,
+        platform: str = "aiocqhttp",
+        extras: dict | None = None,
+        umo_cfg: dict | None = None,
+        global_cfg: dict | None = None,
+    ):
+        ctx_cfg = {
+            "agent": {"runtime": "astrbot", "config": {}},
+            "provider_settings": {
+                "streaming_response": False,
+                "unsupported_streaming_strategy": "turn_off",
+            },
+            **(global_cfg or {}),
+        }
+        plugin_ctx = SimpleNamespace(
+            agent=SimpleNamespace(find_active_chat=AsyncMock(return_value=None)),
+            persona_manager=MagicMock(),
+            get_config=MagicMock(return_value=umo_cfg if umo_cfg is not None else {}),
+        )
+        pipe_ctx = SimpleNamespace(
+            astrbot_config=ctx_cfg,
+            plugin_manager=SimpleNamespace(context=plugin_ctx),
+        )
+        ev_extras = dict(extras or {})
+        ev = MagicMock(spec=AstrMessageEvent)
+        ev.message_str = "hi"
+        ev.message_obj = SimpleNamespace(message=[Plain(text="hi")])
+        ev.unified_msg_origin = f"{platform}:FriendMessage:u1"
+        ev.get_platform_name.return_value = platform
+        ev.get_extra.side_effect = lambda key=None, default=None: (
+            ev_extras if key is None else ev_extras.get(key, default)
+        )
+        ev.send_typing = AsyncMock()
+        ev.stop_typing = AsyncMock()
+        ev.send = AsyncMock()
+        return pipe_ctx, ev
+
+    monkeypatch.setattr(
+        internal_stage,
+        "prepare_agent_input",
+        AsyncMock(side_effect=RuntimeError("secret host=internal.corp")),
+    )
+
+    resolve_mock = AsyncMock(return_value="Custom persona sorry")
+    monkeypatch.setattr(
+        internal_stage, "resolve_persona_custom_error_message", resolve_mock
+    )
+    pipe_ctx, ev = _make_stage_and_event()
+    await stage.initialize(pipe_ctx)
+    _ = [item async for item in stage.process(ev, "")]
+    resolve_mock.assert_awaited_once()
+    assert ev.send.await_args.args[0].get_plain_text() == "Custom persona sorry"
+
+    resolve_mock.reset_mock()
+    resolve_mock.return_value = None
+    pipe_ctx, ev = _make_stage_and_event(
+        extras={PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY: None, "locale": ["unhashable"]},
+        umo_cfg={"platform_settings": {"locale": "en-US"}},
+        global_cfg={"platform_settings": {"locale": "zh-CN"}},
+    )
+    await stage.initialize(pipe_ctx)
+    _ = [item async for item in stage.process(ev, "")]
+    resolve_mock.assert_not_awaited()
+    sent = ev.send.await_args.args[0].get_plain_text()
+    assert sent == "LLM request failed: Unknown error"
+    assert "internal.corp" not in sent
+
+    for loc, expected in (
+        ("ja-JP", "LLM リクエストに失敗しました：不明なエラー"),
+        ("ru-RU", "Ошибка запроса к LLM: Неизвестная ошибка"),
+    ):
+        pipe_ctx, ev = _make_stage_and_event(
+            extras={PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY: None, "locale": loc}
+        )
+        await stage.initialize(pipe_ctx)
+        _ = [item async for item in stage.process(ev, "")]
+        assert ev.send.await_args.args[0].get_plain_text() == expected
+
+    pipe_ctx, ev = _make_stage_and_event(
+        platform="webchat",
+        extras={PERSONA_CUSTOM_ERROR_MESSAGE_EXTRA_KEY: None},
+    )
+    await stage.initialize(pipe_ctx)
+    _ = [item async for item in stage.process(ev, "")]
+    sent_chain = ev.send.await_args.args[0]
+    assert sent_chain.type == "chatui_error"
+    assert "internal.corp" in sent_chain.chain[0].data["message"]

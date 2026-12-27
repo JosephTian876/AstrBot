@@ -216,6 +216,8 @@ class AiocqhttpAdapter(Platform):
         self,
         event: Event,
         get_reply=True,
+        *,
+        peer_user_id: int | str | None = None,
     ) -> AstrBotMessage:
         """OneBot V11 消息类事件
 
@@ -270,6 +272,75 @@ class AiocqhttpAdapter(Platform):
 
             elif t == "file":
                 for m in m_group:
+                    data = m["data"]
+                    file_id = str(data.get("file_id") or data.get("id") or "")
+
+                    def _to_int(val: Any) -> int | None:
+                        if isinstance(val, bool) or val in (None, ""):
+                            return None
+                        try:
+                            return int(val)
+                        except (TypeError, ValueError):
+                            return None
+
+                    raw_sz = _to_int(data.get("file_size"))
+                    if raw_sz is None:
+                        raw_sz = _to_int(data.get("size"))
+                    file_size = raw_sz if raw_sz is not None and raw_sz >= 0 else None
+                    busid = _to_int(data.get("busid"))
+                    is_group = abm.type == MessageType.GROUP_MESSAGE
+                    is_private = abm.type == MessageType.FRIEND_MESSAGE
+                    action = (
+                        "get_group_file_url" if is_group else "get_private_file_url"
+                    )
+                    base_params: dict[str, Any] = {"file_id": file_id, **routing_params}
+                    if is_group:
+                        base_params["group_id"] = event.group_id
+                        if busid is not None:
+                            base_params["busid"] = busid
+                    elif data.get("file_hash") not in (None, ""):
+                        base_params["file_hash"] = data["file_hash"]
+
+                    url_refresher = None
+                    if file_id and (is_group or is_private):
+                        ref_params = dict(base_params)
+                        if is_private:
+                            uid_raw = (
+                                peer_user_id
+                                if peer_user_id not in (None, "")
+                                else event.get("user_id") or event.sender.get("user_id")
+                            )
+                            if (
+                                uid_raw not in (None, "")
+                                and str(uid_raw) != abm.self_id
+                            ):
+                                uid_int = _to_int(uid_raw)
+                                ref_params["user_id"] = (
+                                    uid_int if uid_int is not None else uid_raw
+                                )
+                        bot = self.bot
+
+                        async def _refresh(
+                            a: str = action,
+                            p: dict[str, Any] = ref_params,
+                            b: Any = bot,
+                        ) -> str | None:
+                            res = await b.call_action(action=a, **p)
+                            u = res.get("url") if isinstance(res, dict) else None
+                            return (
+                                u
+                                if isinstance(u, str)
+                                and u.startswith(("http://", "https://"))
+                                else None
+                            )
+
+                        url_refresher = _refresh
+
+                    meta: dict[str, Any] = {
+                        "file_id": file_id or None,
+                        "file_size": file_size,
+                        "url_refresher": url_refresher,
+                    }
                     if m["data"].get("url") and m["data"].get("url").startswith("http"):
                         # Lagrange
                         logger.info("guessing lagrange")
@@ -280,24 +351,19 @@ class AiocqhttpAdapter(Platform):
                             or m["data"].get("file", "")
                             or "file"
                         )
-                        abm.message.append(File(name=file_name, url=m["data"]["url"]))
+                        abm.message.append(
+                            File(name=file_name, url=m["data"]["url"], **meta)
+                        )
                     else:
                         try:
                             # Napcat
-                            ret = None
-                            if abm.type == MessageType.GROUP_MESSAGE:
-                                ret = await self.bot.call_action(
-                                    action="get_group_file_url",
-                                    file_id=m["data"]["file_id"],
-                                    group_id=event.group_id,
-                                    **routing_params,
-                                )
-                            elif abm.type == MessageType.FRIEND_MESSAGE:
-                                ret = await self.bot.call_action(
-                                    action="get_private_file_url",
-                                    file_id=m["data"]["file_id"],
-                                    **routing_params,
-                                )
+                            if not file_id:
+                                raise ValueError("Missing file_id")
+                            ret = (
+                                await self.bot.call_action(action=action, **base_params)
+                                if (is_group or is_private)
+                                else None
+                            )
                             if ret and "url" in ret:
                                 file_url = ret["url"]  # https
                                 # 优先从 API 返回值获取文件名，其次从原始消息数据获取
@@ -307,7 +373,7 @@ class AiocqhttpAdapter(Platform):
                                     or m["data"].get("file", "")
                                     or m["data"].get("file_name", "")
                                 )
-                                a = File(name=file_name, url=file_url)
+                                a = File(name=file_name, url=file_url, **meta)
                                 abm.message.append(a)
                             else:
                                 logger.error(f"获取文件失败: {ret}")
@@ -340,6 +406,11 @@ class AiocqhttpAdapter(Platform):
                             abm_reply = await self._convert_handle_message_event(
                                 new_event,
                                 get_reply=False,
+                                peer_user_id=(
+                                    abm.sender.user_id
+                                    if abm.type == MessageType.FRIEND_MESSAGE
+                                    else None
+                                ),
                             )
 
                             reply_seg = Reply(
