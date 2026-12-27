@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from openai import (
@@ -418,12 +419,24 @@ class ProviderOpenAIOfficial(Provider):
 
         return url
 
+    def _supports_mp3_audio_input(self) -> bool:
+        api_base = str(self.provider_config.get("api_base") or "").strip()
+        host = (urlparse(api_base).hostname or "").lower() if api_base else ""
+        if not api_base or host in {
+            "api.openai.com",
+            "generativelanguage.googleapis.com",
+        }:
+            return True
+        model = str(self.get_model() or "").strip().lower().rsplit("/", 1)[-1]
+        return model.startswith(("gemini-", "gpt-4o-audio", "gpt-audio"))
+
     async def _resolve_audio_part(self, audio_ref: str) -> dict | None:
         try:
             audio_data = await resolve_media_ref_to_base64_data(
                 audio_ref,
                 media_type="audio",
                 strict=True,
+                preserve_mp3=self._supports_mp3_audio_input(),
             )
         except Exception as exc:
             logger.warning("音频预处理失败，将忽略。错误: %s", exc)

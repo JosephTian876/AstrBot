@@ -386,7 +386,7 @@ class ProviderRequest:
                         default_suffix=".wav",
                     ).to_base64_data(
                         strict=True,
-                        target_format="wav",
+                        preserve_mp3=True,
                     )
                 except Exception as exc:
                     logger.warning("音频预处理失败，将忽略。错误: %s", exc)

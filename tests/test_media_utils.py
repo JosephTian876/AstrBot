@@ -1318,3 +1318,44 @@ async def test_image_base64_data_degrades_download_http_error(tmp_path, monkeypa
     monkeypatch.setattr(media_utils, "download_file", AsyncMock(side_effect=boom))
     with pytest.raises(RuntimeError, match="unexpected"):
         await resolve(url, media_type="image")
+
+
+@pytest.mark.asyncio
+async def test_audio_file_name_and_scoped_preserve_mp3(tmp_path, monkeypatch):
+    assert media_utils.is_audio_file_name("v1.2 recording", "/tmp/clip.mp3")
+    assert not media_utils.is_audio_file_name("clip.webm")
+
+    mp3 = tmp_path / "sample.mp3"
+    mp3.write_bytes(b"ID3" + b"\x00" * 32)
+    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16
+
+    async def fake_ensure_wav(_src: str) -> str:
+        out = tmp_path / "converted.wav"
+        out.write_bytes(wav_bytes)
+        return str(out)
+
+    monkeypatch.setattr(media_utils, "ensure_wav", fake_ensure_wav)
+
+    preserved = await media_utils.resolve_media_ref_to_base64_data(
+        str(mp3), media_type="audio", strict=True, preserve_mp3=True
+    )
+    assert preserved is not None and preserved.mime_type == "audio/mpeg"
+    defaulted = await media_utils.resolve_media_ref_to_base64_data(
+        str(mp3), media_type="audio", strict=True
+    )
+    assert defaulted is not None and defaulted.mime_type == "audio/wav"
+
+    from astrbot.core.provider.entities import ProviderRequest
+
+    extless = tmp_path / "voice_blob"
+    extless.write_bytes(wav_bytes)
+    assembled = await ProviderRequest(
+        prompt="listen", audio_urls=[str(mp3), str(extless)]
+    ).assemble_context()
+    urls = [
+        b["audio_url"]["url"]
+        for b in assembled["content"]
+        if b.get("type") == "audio_url"
+    ]
+    assert urls[0].startswith("data:audio/mpeg;base64,")
+    assert urls[1].startswith("data:audio/wav;base64,")

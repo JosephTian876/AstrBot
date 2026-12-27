@@ -167,10 +167,13 @@ async def test_gemini_prepare_conversation_resolves_url_history_audio(
 ):
     audio_url = "https://example.com/history.mp3"
 
-    async def fake_resolve_media_ref(media_ref, *, media_type, strict):
+    async def fake_resolve_media_ref(
+        media_ref, *, media_type, strict, preserve_mp3=False
+    ):
         assert media_ref == audio_url
         assert media_type == "audio"
         assert strict is True
+        assert preserve_mp3 is True
         return SimpleNamespace(base64_data="YXVkaW8=", mime_type="audio/mpeg")
 
     monkeypatch.setattr(

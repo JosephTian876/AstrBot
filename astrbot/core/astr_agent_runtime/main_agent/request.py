@@ -36,7 +36,9 @@ from astrbot.core.provider import Provider
 from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.star.context import Context
 from astrbot.core.utils.media_utils import (
+    MAX_AUDIO_FILE_BYTES,
     describe_media_ref,
+    is_audio_file_name,
     is_file_uri,
     is_recoverable_image_error,
 )
@@ -53,11 +55,14 @@ async def _append_file_attachment(
     *,
     quoted: bool = False,
 ) -> None:
-    """Resolve a File attachment into user text, degrading cleanly on errors."""
+    """Resolve a File attachment, promoting bounded audio files to req.audio_urls."""
     file_name = comp.name or "file"
     scope = " in quoted message" if quoted else ""
+    fallback_ref = getattr(comp, "file_", None) or getattr(comp, "url", None)
+    is_audio = is_audio_file_name(comp.name, fallback_ref)
+    limit = MAX_AUDIO_FILE_BYTES if is_audio else MAX_AUTO_DOWNLOAD_FILE_BYTES
     try:
-        file_path = await comp.get_file(max_bytes=MAX_AUTO_DOWNLOAD_FILE_BYTES)
+        file_path = await comp.get_file(max_bytes=limit)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "File attachment%s %s is unavailable (%s).",
@@ -69,12 +74,22 @@ async def _append_file_attachment(
     if not file_path:
         file_size = getattr(comp, "file_size", None)
         exceeded = getattr(comp, "_exceeded_max_bytes", None)
-        if isinstance(file_size, int) and file_size > MAX_AUTO_DOWNLOAD_FILE_BYTES:
+        if isinstance(file_size, int) and file_size > limit:
             size_mb = file_size / (1024 * 1024)
-            text = f"[File Attachment{scope}: name {file_name}, size {size_mb:.1f} MB (too large to preload)]"
-        elif isinstance(exceeded, int) and exceeded >= MAX_AUTO_DOWNLOAD_FILE_BYTES:
-            limit_mb = MAX_AUTO_DOWNLOAD_FILE_BYTES / (1024 * 1024)
-            text = f"[File Attachment{scope}: name {file_name}, size >{limit_mb:.0f} MB (too large to preload)]"
+            text = (
+                f"[Audio File Attachment{scope} (too large to load inline): "
+                f"name {file_name}, size {size_mb:.1f} MB]"
+                if is_audio
+                else f"[File Attachment{scope}: name {file_name}, size {size_mb:.1f} MB (too large to preload)]"
+            )
+        elif isinstance(exceeded, int) and exceeded >= limit:
+            limit_mb = limit / (1024 * 1024)
+            text = (
+                f"[Audio File Attachment{scope} (too large to load inline): "
+                f"name {file_name}, size >{limit_mb:.0f} MB]"
+                if is_audio
+                else f"[File Attachment{scope}: name {file_name}, size >{limit_mb:.0f} MB (too large to preload)]"
+            )
         else:
             text = f"[File Attachment{scope} unavailable: name {file_name}]"
         req.extra_user_content_parts.append(TextPart(text=text))
@@ -82,6 +97,36 @@ async def _append_file_attachment(
     if getattr(comp, "_is_temp_download", False) is True:
         event.track_temporary_local_file(file_path)
     resolved_name = comp.name or Path(file_path).name
+    if is_audio or is_audio_file_name(resolved_name, file_path):
+        if getattr(comp, "_stt_transcribed", False) is True:
+            req.extra_user_content_parts.append(
+                TextPart(
+                    text=f"[Audio File Attachment{scope}: name {resolved_name}, path {file_path}]"
+                )
+            )
+            return
+        try:
+            local_size = Path(file_path).stat().st_size
+        except OSError:
+            local_size = 0
+        if local_size > MAX_AUDIO_FILE_BYTES:
+            size_mb = local_size / (1024 * 1024)
+            req.extra_user_content_parts.append(
+                TextPart(
+                    text=(
+                        f"[Audio File Attachment{scope} (too large to load inline): "
+                        f"name {resolved_name}, path {file_path}, size {size_mb:.1f} MB]"
+                    )
+                )
+            )
+            return
+        req.audio_urls.append(file_path)
+        req.extra_user_content_parts.append(
+            TextPart(
+                text=f"[Audio File Attachment{scope}: name {resolved_name}, path {file_path}]"
+            )
+        )
+        return
     req.extra_user_content_parts.append(
         TextPart(
             text=f"[File Attachment{scope}: name {resolved_name}, path {file_path}]"

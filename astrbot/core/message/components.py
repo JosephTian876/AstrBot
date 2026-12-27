@@ -983,6 +983,7 @@ class File(BaseMessageComponent):
     _is_temp_download: bool = PrivateAttr(default=False)
     _download_failed_url: str | None = PrivateAttr(default=None)
     _exceeded_max_bytes: int | None = PrivateAttr(default=None)
+    _stt_transcribed: bool = PrivateAttr(default=False)
 
     def __init__(
         self,

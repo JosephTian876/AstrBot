@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from astrbot.core.message.components import Image, Plain, Record, Reply
+from astrbot.core.message.components import File, Image, Plain, Record, Reply
 from astrbot.core.pipeline.preprocess_stage import stage as preprocess_stage
 from astrbot.core.pipeline.preprocess_stage.stage import PreProcessStage
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
@@ -297,3 +297,76 @@ async def test_preprocess_stt_propagates_cancellation(tmp_path):
 
     with pytest.raises(asyncio.CancelledError):
         await stage.process(event)
+
+
+@pytest.mark.asyncio
+async def test_preprocess_stt_audio_file_preserves_component_and_normalizes_wav(
+    tmp_path, monkeypatch
+):
+    mp3_path = tmp_path / "note.mp3"
+    mp3_path.write_bytes(b"ID3" + b"\x00" * 32)
+    wav_path = tmp_path / "note.wav"
+    wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16)
+    seen: list[str] = []
+
+    async def fake_ensure_wav(src: str) -> str:
+        assert src == str(mp3_path)
+        return str(wav_path)
+
+    async def get_text(audio_url: str) -> str:
+        seen.append(audio_url)
+        return "audio file transcript"
+
+    monkeypatch.setattr(preprocess_stage, "ensure_wav", fake_ensure_wav)
+    config = {"provider_stt_settings": {"enable": True}}
+    context = SimpleNamespace(
+        get_config=lambda **_: config,
+        get_using_stt_provider_async=lambda _: asyncio.sleep(
+            0, result=SimpleNamespace(get_text=get_text)
+        ),
+    )
+    stage = PreProcessStage()
+    await stage.initialize(
+        SimpleNamespace(
+            astrbot_config=config,
+            plugin_manager=SimpleNamespace(context=context),
+        )
+    )
+    event = FakeEvent(
+        [
+            File(name="note.mp3", file=str(mp3_path)),
+            Reply(
+                id="r1",
+                sender_nickname="Bob",
+                chain=[File(name="q.mp3", file=str(mp3_path))],
+            ),
+        ]
+    )
+    await stage.process(event)
+
+    assert seen == [str(wav_path), str(wav_path)]
+    assert isinstance(event.get_messages()[0], File)
+    assert event.get_messages()[0]._stt_transcribed is True
+    assert isinstance(event.get_messages()[1], Plain)
+    assert event.get_messages()[1].text == "audio file transcript"
+    quoted_file = event.get_messages()[2].chain[0]
+    assert isinstance(quoted_file, File) and quoted_file._stt_transcribed is True
+
+    from astrbot.core.astr_agent_runtime import main_agent as ama
+    from astrbot.core.astr_agent_runtime.main_agent import request as request_build
+
+    event.get_platform_name = lambda: "aiocqhttp"
+    event.get_extra = lambda key=None, default=None: None
+    event.set_extra = lambda key, val: None
+    req, _ = await request_build.collect_initial_request(
+        event,
+        context,
+        ama.MainAgentBuildConfig(tool_call_timeout=60),
+    )
+    assert req is not None
+    assert req.audio_urls == []
+    texts = [part.text for part in req.extra_user_content_parts]
+    assert any("Audio File Attachment: name note.mp3" in t for t in texts)
+    assert any(
+        "Audio File Attachment in quoted message: name q.mp3" in t for t in texts
+    )

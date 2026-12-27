@@ -452,6 +452,7 @@ class ProviderGoogleGenAI(Provider):
                 url,
                 media_type="audio",
                 strict=True,
+                preserve_mp3=True,
             )
             if audio_data is None:
                 raise ValueError(
@@ -1459,6 +1460,7 @@ class ProviderGoogleGenAI(Provider):
                     audio_path,
                     media_type="audio",
                     strict=True,
+                    preserve_mp3=True,
                 )
             except Exception as exc:
                 logger.warning(

@@ -88,11 +88,43 @@ ANIMATED_MONTAGE_GRID = 3
 
 ANIMATED_MONTAGE_FRAME_COUNT = ANIMATED_MONTAGE_GRID * ANIMATED_MONTAGE_GRID
 
+AUDIO_FILE_EXTENSIONS = frozenset(
+    {
+        ".mp3",
+        ".wav",
+        ".m4a",
+        ".flac",
+        ".ogg",
+        ".opus",
+        ".aac",
+        ".amr",
+        ".silk",
+        ".slk",
+        ".wma",
+    }
+)
+MAX_AUDIO_FILE_BYTES = 20 * 1024 * 1024
+
+
+def is_audio_file_name(
+    name: str | None,
+    fallback_ref: str | None = None,
+) -> bool:
+    """Return whether a file name or reference has a supported audio extension."""
+    for candidate in (name, fallback_ref):
+        if not candidate:
+            continue
+        cleaned = str(candidate).split("?", 1)[0].split("#", 1)[0]
+        if Path(cleaned).suffix.lower() in AUDIO_FILE_EXTENSIONS:
+            return True
+    return False
+
+
 AUDIO_FORMAT_MIME_TYPES = {
     "aac": "audio/aac",
     "amr": "audio/amr",
     "flac": "audio/flac",
-    "mp3": "audio/mp3",
+    "mp3": "audio/mpeg",
     "mp4": "audio/mp4",
     "ogg": "audio/ogg",
     "opus": "audio/opus",
@@ -1707,6 +1739,7 @@ async def resolve_media_ref_to_base64_data(
     *,
     media_type: str,
     strict: bool = False,
+    preserve_mp3: bool = False,
 ) -> ResolvedMediaData | None:
     """Resolve a media reference to base64 data through one shared entrypoint.
 
@@ -1717,7 +1750,9 @@ async def resolve_media_ref_to_base64_data(
     if media_type == "image":
         return await resolve_image_ref_to_base64_data(media_ref, strict=strict)
     if media_type == "audio":
-        return await resolve_audio_ref_to_base64_data(media_ref)
+        return await resolve_audio_ref_to_base64_data(
+            media_ref, preserve_mp3=preserve_mp3
+        )
 
     return await MediaResolver(
         media_ref,

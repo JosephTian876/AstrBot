@@ -3394,3 +3394,27 @@ async def test_openrouter_anthropic_cache_control_overrides(
         assert "cache_control" not in extra_body
     else:
         assert extra_body.get("cache_control") == expected_cache
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("api_base", "model", "expected"),
+    [
+        ("", "gpt-4o-mini", True),
+        ("https://api.openai.com/v1", "gpt-4o-mini", True),
+        ("https://generativelanguage.googleapis.com/v1beta/openai", "custom", True),
+        ("https://openrouter.ai/api/v1", "google/gemini-2.5-flash", True),
+        ("https://openrouter.ai/api/v1", "openai/gpt-4o-audio-preview", True),
+        ("https://openrouter.ai/api/v1", "qwen/qwen2-audio-7b-instruct", False),
+        ("https://relay.example.com/v1", "google/gemini-2.5-pro", True),
+        ("http://127.0.0.1:8080/v1", "qwen2-audio", False),
+    ],
+)
+async def test_supports_mp3_audio_input_gates_hosts_and_namespaced_models(
+    api_base, model, expected
+):
+    provider = _make_provider({"api_base": api_base, "model": model})
+    try:
+        assert provider._supports_mp3_audio_input() is expected
+    finally:
+        await provider.terminate()

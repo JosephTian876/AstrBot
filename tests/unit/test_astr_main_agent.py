@@ -3962,3 +3962,84 @@ async def test_internal_agent_sub_stage_persona_error_and_safe_fallback(monkeypa
     sent_chain = ev.send.await_args.args[0]
     assert sent_chain.type == "chatui_error"
     assert "internal.corp" in sent_chain.chain[0].data["message"]
+
+
+@pytest.mark.asyncio
+async def test_audio_file_attachment_promotion_and_size_caps(
+    monkeypatch, tmp_path, mock_event, mock_context
+):
+    from astrbot.core.message import components as comp_mod
+    from astrbot.core.utils.io import DownloadFileTooLargeError
+
+    small_mp3 = tmp_path / "song.mp3"
+    small_mp3.write_bytes(b"ID3" + b"\x00" * 32)
+    quoted_wav = tmp_path / "voice.wav"
+    quoted_wav.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 16)
+    big_local = tmp_path / "huge_local.mp3"
+    big_local.write_bytes(b"ID3" + b"\x00" * 32)
+
+    async def fake_download(
+        url: str, path: str, *, max_bytes: int | None = None
+    ) -> None:
+        assert max_bytes == 20 * 1024 * 1024
+        raise DownloadFileTooLargeError("too large", max_bytes=max_bytes)
+
+    monkeypatch.setattr(comp_mod, "download_file", fake_download)
+    monkeypatch.setattr(comp_mod, "get_astrbot_temp_path", lambda: str(tmp_path))
+
+    orig_stat = Path.stat
+
+    def fake_stat(self, *args, **kwargs):
+        st = orig_stat(self, *args, **kwargs)
+        if self == big_local:
+            return SimpleNamespace(st_size=25 * 1024 * 1024)
+        return st
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+
+    transcribed = File(name="stt.mp3", file=str(small_mp3))
+    transcribed._stt_transcribed = True
+    mock_event.message_obj.message = [
+        File(name="song.mp3", file=str(small_mp3)),
+        transcribed,
+        File(
+            name="declared_big.flac",
+            url="https://example.test/big.flac",
+            file_size=25 * 1024 * 1024,
+        ),
+        File(name="stream_big.ogg", url="https://example.test/stream.ogg"),
+        File(name="huge_local.mp3", file=str(big_local)),
+        Reply(
+            id="r1",
+            sender_nickname="Bob",
+            chain=[File(name="voice.wav", file=str(quoted_wav))],
+        ),
+    ]
+    mock_event.message_str = "listen"
+
+    req, _ = await request_build.collect_initial_request(
+        mock_event,
+        mock_context,
+        ama.MainAgentBuildConfig(tool_call_timeout=60),
+    )
+    assert req is not None
+    assert req.audio_urls == [str(small_mp3), str(quoted_wav)]
+    texts = [part.text for part in req.extra_user_content_parts]
+    assert f"[Audio File Attachment: name song.mp3, path {small_mp3}]" in texts
+    assert f"[Audio File Attachment: name stt.mp3, path {small_mp3}]" in texts
+    assert (
+        "[Audio File Attachment (too large to load inline): name declared_big.flac, size 25.0 MB]"
+        in texts
+    )
+    assert (
+        "[Audio File Attachment (too large to load inline): name stream_big.ogg, size >20 MB]"
+        in texts
+    )
+    assert (
+        f"[Audio File Attachment (too large to load inline): name huge_local.mp3, path {big_local}, size 25.0 MB]"
+        in texts
+    )
+    assert (
+        f"[Audio File Attachment in quoted message: name voice.wav, path {quoted_wav}]"
+        in texts
+    )

@@ -5,14 +5,16 @@ import traceback
 from pathlib import Path
 
 from astrbot.core import logger
-from astrbot.core.message.components import Image, Plain, Record, Reply
+from astrbot.core.message.components import File, Image, Plain, Record, Reply
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
 from astrbot.core.utils.media_utils import (
+    MAX_AUDIO_FILE_BYTES,
     describe_media_ref,
     detect_image_mime_type_async,
     ensure_wav,
     file_uri_to_path,
+    is_audio_file_name,
     is_file_uri,
 )
 
@@ -233,11 +235,23 @@ class PreProcessStage(Stage):
                 )
                 return
 
-            async def _stt_record(record_comp: Record, is_reply: bool = False):
-                """对单个 Record 组件执行语音转文本，成功返回 Plain，失败返回 None。"""
+            async def _stt_audio(audio_comp: Record | File, is_reply: bool = False):
+                """Transcribe a Record or bounded audio File component."""
                 prefix = "referenced " if is_reply else ""
                 try:
-                    path = await record_comp.convert_to_file_path()
+                    if isinstance(audio_comp, Record):
+                        path = await audio_comp.convert_to_file_path()
+                    else:
+                        raw_path = await audio_comp.get_file(
+                            max_bytes=MAX_AUDIO_FILE_BYTES
+                        )
+                        if not raw_path:
+                            return None
+                        self._track_temp_media(event, raw_path)
+                        if Path(raw_path).stat().st_size > MAX_AUDIO_FILE_BYTES:
+                            return None
+                        path = await ensure_wav(raw_path)
+                        self._track_temp_media(event, path)
                 except Exception as e:
                     logger.warning(f"Failed to resolve the {prefix}voice path: {e}")
                     return None
@@ -265,20 +279,31 @@ class PreProcessStage(Stage):
                         break
                 return None
 
-            message_chain = event.get_messages()
-            for idx, component in enumerate(message_chain):
-                if isinstance(component, Record):
-                    plain_comp = await _stt_record(component)
-                    if plain_comp:
-                        message_chain[idx] = plain_comp
-                        event.message_str += plain_comp.text
-                        event.message_obj.message_str += plain_comp.text
+            async def _apply_stt_to_chain(chain: list, *, is_reply: bool) -> None:
+                insertions: list[tuple[int, Plain]] = []
+                for idx, comp in enumerate(chain):
+                    if isinstance(comp, Record):
+                        if plain := await _stt_audio(comp, is_reply=is_reply):
+                            chain[idx] = plain
+                            if not is_reply:
+                                event.message_str += plain.text
+                                event.message_obj.message_str += plain.text
+                    elif isinstance(comp, File) and is_audio_file_name(
+                        comp.name,
+                        getattr(comp, "file_", None) or getattr(comp, "url", None),
+                    ):
+                        if plain := await _stt_audio(comp, is_reply=is_reply):
+                            comp._stt_transcribed = True
+                            insertions.append((idx, plain))
+                            if not is_reply:
+                                event.message_str += plain.text
+                                event.message_obj.message_str += plain.text
+                for idx, plain in reversed(insertions):
+                    chain.insert(idx + 1, plain)
 
-            # Also STT for Record components inside Reply chains
+            await _apply_stt_to_chain(event.get_messages(), is_reply=False)
+
+            # Also STT for Record and audio File components inside Reply chains
             for component in event.get_messages():
                 if isinstance(component, Reply) and component.chain:
-                    for idx, reply_comp in enumerate(component.chain):
-                        if isinstance(reply_comp, Record):
-                            plain_comp = await _stt_record(reply_comp, is_reply=True)
-                            if plain_comp:
-                                component.chain[idx] = plain_comp
+                    await _apply_stt_to_chain(component.chain, is_reply=True)

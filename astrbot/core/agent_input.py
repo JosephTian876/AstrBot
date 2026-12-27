@@ -26,6 +26,8 @@ from astrbot.core.utils.file_extract import extract_file_moonshotai
 from astrbot.core.utils.image_input import prepare_request_images
 from astrbot.core.utils.media_utils import (
     IMAGE_COMPRESS_DEFAULT_MAX_SIZE,
+    MAX_AUDIO_FILE_BYTES,
+    is_audio_file_name,
     model_image_max_size,
 )
 from astrbot.core.utils.string_utils import normalize_and_dedupe_strings
@@ -130,8 +132,14 @@ def append_system_reminders(
 
 async def _resolve_file_attachment(event: AstrMessageEvent, comp: File) -> str:
     """Resolve a File component safely and track newly downloaded temp files."""
+    fallback_ref = getattr(comp, "file_", None) or getattr(comp, "url", None)
+    limit = (
+        MAX_AUDIO_FILE_BYTES
+        if is_audio_file_name(comp.name, fallback_ref)
+        else MAX_AUTO_DOWNLOAD_FILE_BYTES
+    )
     try:
-        path = await comp.get_file(max_bytes=MAX_AUTO_DOWNLOAD_FILE_BYTES)
+        path = await comp.get_file(max_bytes=limit)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "File attachment %s is unavailable (%s).",
