@@ -181,3 +181,70 @@ class TestToolCalls:
         # 文本 + tool call JSON 都应被计算
         text_only = counter.count_tokens([_msg("assistant", "calling tool")])
         assert tokens > text_only
+
+    def test_tool_calls_exclude_opaque_metadata_and_preserve_arguments(self):
+        huge_sig = "S" * 40_000
+        base = Message(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                {
+                    "type": "function",
+                    "id": "1",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "Beijing", "signature": "user_value"}',
+                    },
+                }
+            ],
+        )
+        signed = Message(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                {
+                    "type": "function",
+                    "id": "1",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "Beijing", "signature": "user_value"}',
+                    },
+                    "extra_content": {"google": {"thought_signature": huge_sig}},
+                }
+            ],
+        )
+        assert counter.count_tokens([signed]) == counter.count_tokens([base])
+        assert counter.count_tokens([signed]) > 0
+
+    def test_tool_calls_handle_nested_mappings_and_malformed_entries(self):
+        from types import MappingProxyType, SimpleNamespace
+
+        proxy_tc = MappingProxyType(
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": MappingProxyType(
+                    {
+                        "name": "lookup",
+                        "arguments": '{"q": "ok"}',
+                        "thought_signature": "X" * 20_000,
+                        "raw": b"bytes-ok",
+                    }
+                ),
+                "extra_content": MappingProxyType({"thoughtSignature": "Y" * 20_000}),
+            }
+        )
+        msg_proxy = Message.model_construct(
+            role="assistant",
+            content=None,
+            tool_calls=[proxy_tc, None, "malformed", SimpleNamespace(model_dump="bad")],
+        )
+        tokens = counter.count_tokens([msg_proxy])
+        assert 0 < tokens < 200
+
+        msg_bad_container = Message.model_construct(
+            role="assistant", content="hi", tool_calls={"not": "a list"}
+        )
+        assert counter.count_tokens([msg_bad_container]) == counter.count_tokens(
+            [_msg("assistant", "hi")]
+        )

@@ -1,6 +1,7 @@
 import json
 import re
-from typing import Protocol, runtime_checkable
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol, runtime_checkable
 
 from ..message import AudioURLPart, ImageURLPart, Message, TextPart, ThinkPart
 
@@ -45,6 +46,33 @@ EMOJI_TOKEN_ESTIMATE = 2.0
 EMOJI_PATTERN = re.compile("[\u200d\u2600-\u27bf\ufe00-\ufe0f\U0001f000-\U0001faff]")
 
 
+# Opaque provider metadata (such as Gemini base64 thought signatures) attached
+# to tool calls is not billed as prompt text and must not inflate local token
+# estimation.
+_OPAQUE_TOOL_CALL_KEYS = frozenset(
+    {"extra_content", "thought_signature", "thoughtSignature", "signature"}
+)
+
+
+def _strip_opaque_tool_call_metadata(value: Any) -> Any:
+    """Recursively normalize Mapping/BaseModel tool calls and drop opaque metadata."""
+    model_dump = getattr(value, "model_dump", None)
+    if callable(model_dump):
+        try:
+            value = model_dump()
+        except Exception:
+            return str(value)
+    if isinstance(value, Mapping):
+        return {
+            str(key): _strip_opaque_tool_call_metadata(item)
+            for key, item in value.items()
+            if key not in _OPAQUE_TOOL_CALL_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_strip_opaque_tool_call_metadata(item) for item in value]
+    return value
+
+
 class EstimateTokenCounter:
     """Estimate token counter implementation.
     Provides a simple estimation of token count based on character types.
@@ -75,12 +103,15 @@ class EstimateTokenCounter:
                     elif isinstance(part, AudioURLPart):
                         total += AUDIO_TOKEN_ESTIMATE
 
-            if msg.tool_calls:
-                for tc in msg.tool_calls:
-                    tc_str = json.dumps(
-                        tc if isinstance(tc, dict) else tc.model_dump(),
-                        ensure_ascii=False,
-                    )
+            tool_calls = msg.tool_calls
+            if isinstance(tool_calls, Sequence) and not isinstance(
+                tool_calls, (str, bytes, bytearray)
+            ):
+                for tc in tool_calls:
+                    if tc is None:
+                        continue
+                    tc_data = _strip_opaque_tool_call_metadata(tc)
+                    tc_str = json.dumps(tc_data, ensure_ascii=False, default=str)
                     total += self._estimate_tokens(tc_str)
 
         return total
