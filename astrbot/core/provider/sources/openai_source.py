@@ -857,6 +857,27 @@ class ProviderOpenAIOfficial(Provider):
             )
         payloads["messages"] = final
 
+    def _prepare_extra_body(self, payloads: dict[str, Any]) -> dict[str, Any]:
+        """Build extra_body with custom_extra_body defaults and per-request overrides."""
+        extra_body: dict[str, Any] = {}
+        custom = self.provider_config.get("custom_extra_body")
+        if isinstance(custom, dict):
+            extra_body.update(custom)
+            self._unwrap_nested_extra_body(extra_body)
+        for key in [k for k in payloads if k not in self.default_params]:
+            extra_body[key] = payloads.pop(key)
+        if "reasoning_effort" in payloads:
+            extra_body.pop("reasoning_effort", None)
+        self._apply_provider_specific_request_overrides(
+            extra_body, model=payloads.get("model")
+        )
+        if (
+            self.provider_config.get("provider") == "ollama"
+            and self._ollama_disable_thinking_enabled()
+        ):
+            payloads.pop("reasoning_effort", None)
+        return extra_body
+
     async def _query(
         self,
         payloads: dict,
@@ -875,24 +896,7 @@ class ProviderOpenAIOfficial(Provider):
                 payloads["tools"] = tool_list
                 payloads["tool_choice"] = payloads.get("tool_choice", "auto")
 
-        # 不在默认参数中的参数放在 extra_body 中
-        extra_body = {}
-        to_del = []
-        for key in payloads:
-            if key not in self.default_params:
-                extra_body[key] = payloads[key]
-                to_del.append(key)
-        for key in to_del:
-            del payloads[key]
-
-        # 读取并合并 custom_extra_body 配置
-        custom_extra_body = self.provider_config.get("custom_extra_body", {})
-        if isinstance(custom_extra_body, dict):
-            extra_body.update(custom_extra_body)
-        self._apply_provider_specific_request_overrides(
-            extra_body,
-            model=payloads.get("model"),
-        )
+        extra_body = self._prepare_extra_body(payloads)
 
         self._sanitize_assistant_messages(payloads)
 
@@ -948,24 +952,7 @@ class ProviderOpenAIOfficial(Provider):
                 payloads["tools"] = tool_list
                 payloads["tool_choice"] = payloads.get("tool_choice", "auto")
 
-        # 不在默认参数中的参数放在 extra_body 中
-        extra_body = {}
-        to_del = []
-        for key in payloads:
-            if key not in self.default_params:
-                extra_body[key] = payloads[key]
-                to_del.append(key)
-        for key in to_del:
-            del payloads[key]
-
-        # 读取并合并 custom_extra_body 配置
-        custom_extra_body = self.provider_config.get("custom_extra_body", {})
-        if isinstance(custom_extra_body, dict):
-            extra_body.update(custom_extra_body)
-        self._apply_provider_specific_request_overrides(
-            extra_body,
-            model=payloads.get("model"),
-        )
+        extra_body = self._prepare_extra_body(payloads)
 
         self._sanitize_assistant_messages(payloads)
 
