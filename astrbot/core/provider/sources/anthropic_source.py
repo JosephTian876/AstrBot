@@ -713,6 +713,8 @@ class ProviderAnthropic(Provider):
                 llm_response.replay_origin = (
                     replay_origin if content_block.signature else None
                 )
+            elif content_block.type == "redacted_thinking":
+                llm_response.has_redacted_thinking = True
 
             if content_block.type == "tool_use":
                 raw_id = content_block.id
@@ -807,6 +809,8 @@ class ProviderAnthropic(Provider):
             extra_body = {k: v for k, v in extra_body.items() if k != "tools"}
         reasoning_content = ""
         reasoning_signature = ""
+        has_redacted_thinking = False
+        emitted_signature_marker = False
         stop_reason: str | None = None
         saw_message_stop = False
 
@@ -852,6 +856,13 @@ class ProviderAnthropic(Provider):
                             usage=usage,
                             id=id,
                         )
+                    elif event.content_block.type == "redacted_thinking":
+                        has_redacted_thinking = True
+                        marker = LLMResponse(
+                            "assistant", "", is_chunk=True, usage=usage, id=id
+                        )
+                        marker.has_redacted_thinking = True
+                        yield marker
                     elif event.content_block.type == "tool_use":
                         tool_use_buffer[event.index] = {
                             "id": event.content_block.id,
@@ -890,6 +901,21 @@ class ProviderAnthropic(Provider):
                             reasoning_content += reasoning
                     elif event.delta.type == "signature_delta":
                         reasoning_signature = event.delta.signature
+                        if (
+                            reasoning_signature
+                            and not reasoning_content
+                            and not emitted_signature_marker
+                        ):
+                            emitted_signature_marker = True
+                            yield LLMResponse(
+                                "assistant",
+                                "",
+                                is_chunk=True,
+                                usage=usage,
+                                id=id,
+                                reasoning_signature=reasoning_signature,
+                                replay_origin=replay_origin,
+                            )
                     elif event.delta.type == "input_json_delta":
                         if event.index in tool_use_buffer:
                             tool_use_buffer[event.index]["input_json"] += (
@@ -993,6 +1019,9 @@ class ProviderAnthropic(Provider):
             ]
             final_response.tools_call_name = [call["name"] for call in final_tool_calls]
             final_response.tools_call_ids = [call["id"] for call in final_tool_calls]
+
+        if has_redacted_thinking:
+            final_response.has_redacted_thinking = True
 
         self._ensure_usable_response(
             final_response,

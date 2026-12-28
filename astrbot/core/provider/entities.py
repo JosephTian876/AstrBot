@@ -500,6 +500,8 @@ class LLMResponse:
     """The reasoning content extracted from the LLM, if any."""
     reasoning_signature: str | None = None
     """The signature of the reasoning content, if any."""
+    has_redacted_thinking: bool = False
+    """Whether the provider reported a redacted thinking block."""
     replay_origin: str | None = None
     """Opaque origin fingerprint scoping provider replay state."""
 

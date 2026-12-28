@@ -2,10 +2,12 @@ import asyncio
 import copy
 import inspect
 import json
+import re
 import time
 import traceback
 import typing as T
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field, replace
@@ -23,7 +25,6 @@ from mcp.types import (
 from tenacity import (
     AsyncRetrying,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
 )
 
@@ -39,6 +40,7 @@ from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.agent.tool_image_cache import CachedImage, tool_image_cache
 from astrbot.core.agent_output_content import content_from_chain
 from astrbot.core.exceptions import ConversationPersistenceError, EmptyModelOutputError
+from astrbot.core.message.components import Plain
 from astrbot.core.provider.entities import (
     LLMResponse,
     ProviderRequest,
@@ -125,6 +127,268 @@ class _ModelInterruptedBySteering(Exception):
     """Restart generation within the current step using queued steering input."""
 
 
+class _MissingReasoningOutputError(Exception):
+    def __init__(self, *, retry_same: bool) -> None:
+        self.retry_same = retry_same
+
+
+_HIDDEN_REASONING_RE = re.compile(r"^(?:o1|o3|o4|gpt-5|codex)(?:$|[-.:])")
+_OFF_EFFORTS = frozenset("none off minimal 0 false disabled auto".split())
+_ANTHROPIC_PREFIXES = (
+    "ProviderAnthropic",
+    "ProviderKimiCode",
+    "ProviderMiniMax",
+    "ProviderXiaomiToken",
+)
+_THINK_TAGS = (("<think>", "</think>"), ("<thinking>", "</thinking>"))
+_REASONING_STATE: weakref.WeakKeyDictionary[Provider, dict] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _norm(val: T.Any) -> str:
+    return "" if val is None else str(val).strip().lower()
+
+
+def _record_reasoning(provider: Provider, key: tuple[str, str], exposed: bool) -> None:
+    try:
+        bucket = _REASONING_STATE.setdefault(provider, {})
+    except TypeError:
+        return
+    if key not in bucket and len(bucket) >= 32:
+        bucket.pop(next(iter(bucket)), None)
+    cur = bucket.get(key, 0)
+    bucket[key] = 2 if exposed else (cur - 1 if cur > 1 else -1)
+
+
+def _classify_think(text: str) -> str:
+    low = text.lower()
+    for open_t, close_t in _THINK_TAGS:
+        if open_t.startswith(low):
+            return "hold"
+        if low.startswith(open_t):
+            after = low[len(open_t) :].lstrip()
+            if not after or close_t.startswith(after):
+                return "hold"
+            if after.startswith(close_t):
+                return "collapse" if after[len(close_t) :].strip() else "hold"
+            return "reasoning"
+    return "collapse"
+
+
+@dataclass(slots=True)
+class _ZeroThinkStreamGuard:
+    """Per-attempt pre-emission guard intercepting zero-thinking collapses."""
+
+    provider: Provider
+    state_key: tuple[str, str]
+    armed: bool
+    on_collapse: Callable[[], bool]
+    seen: bool = False
+    emitted: bool = False
+    saw_text_chunk: bool = False
+    _buf: list[LLMResponse] = field(default_factory=list)
+
+    def _flush(self, extra: LLMResponse | None = None) -> list[LLMResponse]:
+        out, self._buf = self._buf, []
+        if extra is not None:
+            out.append(extra)
+        if out:
+            self.emitted = True
+        return out
+
+    def _buffer_copy(
+        self,
+        resp: LLMResponse,
+        chain: T.Sequence[T.Any],
+        *,
+        clear_chain: bool = False,
+    ) -> None:
+        snap = copy.copy(resp)
+        if clear_chain:
+            snap.result_chain = None
+        elif resp.result_chain is not None:
+            snap.result_chain = resp.result_chain.derive(list(chain))
+        self._buf.append(snap)
+
+    def feed(
+        self, resp: LLMResponse, *, allow_final_promotion: bool = False
+    ) -> T.Sequence[LLMResponse]:
+        text = resp.completion_text or ""
+        has_reasoning = bool((resp.reasoning_content or "").strip())
+        has_redacted = bool(getattr(resp, "has_redacted_thinking", False))
+        can_promote = resp.is_chunk or allow_final_promotion
+        if not self.seen and (
+            has_reasoning or resp.reasoning_signature or has_redacted
+        ):
+            self.seen = True
+            if has_reasoning and can_promote and not self.saw_text_chunk:
+                _record_reasoning(self.provider, self.state_key, True)
+        if resp.is_chunk and text.strip():
+            self.saw_text_chunk = True
+        if (
+            resp.is_chunk
+            and (has_redacted or bool(resp.reasoning_signature))
+            and not (text or has_reasoning)
+            and not resp.tools_call_name
+            and not resp.tools_call_args
+        ):
+            return self._flush() if self._buf else ()
+        if not self.armed or self.seen or self.emitted:
+            return self._flush(resp) if self._buf else (resp,)
+        chain = resp.result_chain.chain if resp.result_chain else ()
+        non_text = bool(resp.tools_call_name or resp.tools_call_args) or any(
+            not isinstance(part, Plain) for part in chain
+        )
+        if not resp.is_chunk:
+            if resp.role == "err":
+                self._buf.clear()
+            elif not non_text and (stripped := text.lstrip()):
+                if _classify_think(stripped) == "reasoning":
+                    self.seen = True
+                    if can_promote and not self.saw_text_chunk:
+                        _record_reasoning(self.provider, self.state_key, True)
+                else:
+                    self.armed = self.on_collapse()
+            return self._flush(resp)
+        if non_text:
+            return self._flush(resp)
+        if not text:
+            if resp.usage is not None and len(self._buf) < 64:
+                self._buffer_copy(resp, chain, clear_chain=True)
+            return ()
+        self._buffer_copy(resp, chain)
+        raw = "".join(chunk.completion_text or "" for chunk in self._buf)
+        stripped = raw.lstrip()
+        verdict = _classify_think(stripped) if stripped else "hold"
+        if verdict == "hold" and len(raw) <= 64:
+            return ()
+        if verdict == "reasoning":
+            self.seen = True
+            _record_reasoning(self.provider, self.state_key, True)
+        elif verdict == "collapse":
+            self.armed = self.on_collapse()
+        elif not stripped:
+            self.armed = False
+        return self._flush()
+
+    def finish(self) -> list[LLMResponse]:
+        if self._buf and self.armed and not self.seen and not self.emitted:
+            txt = "".join(c.completion_text or "" for c in self._buf).lstrip()
+            if txt and _classify_think(txt) != "reasoning":
+                self.on_collapse()
+        return self._flush()
+
+
+def _resolve_zero_think_guard(
+    provider: Provider, effective_model: str
+) -> tuple[tuple[str, str], bool]:
+    cfg = getattr(provider, "provider_config", None)
+    if not isinstance(cfg, dict) or not cfg:
+        return (("", ""), False)
+    ptype, cname = _norm(cfg.get("type")), type(provider).__name__
+    if "googlegenai" in ptype or cname == "ProviderGoogleGenAI":
+        return (("", ""), False)
+    is_anthropic = "anthropic" in ptype or cname.startswith(_ANTHROPIC_PREFIXES)
+    is_responses = "openai_responses" in ptype or cname == "ProviderOpenAIResponses"
+    raw_extra = cfg.get("custom_extra_body")
+    extra = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+    if not (is_anthropic or is_responses):
+        for _ in range(4):
+            if not isinstance(nested := extra.pop("extra_body", None), dict):
+                break
+            extra = {**nested, **extra}
+    origin_fn = getattr(provider, "get_replay_origin", None)
+    origin = (
+        origin_fn(model=effective_model, extra_body=extra)
+        if callable(origin_fn)
+        else _norm(effective_model)
+    )
+    fp = (
+        cfg.get("reasoning"),
+        cfg.get("ollama_disable_thinking"),
+        cfg.get("anth_thinking_config"),
+        extra,
+    )
+    key = (origin, json.dumps(fp, sort_keys=True, default=str))
+    ollama_off = cfg.get("ollama_disable_thinking", False)
+    if isinstance(ollama_off, str):
+        ollama_off = _norm(ollama_off) in {"1", "true", "yes", "on"}
+    reasoning_val, thinking_val = extra.get("reasoning"), extra.get("thinking")
+    reasoning_cfg = reasoning_val if isinstance(reasoning_val, dict) else {}
+    if bool(ollama_off) or reasoning_cfg.get("exclude"):
+        return key, False
+    if cfg.get("reasoning") is False or reasoning_cfg.get("enabled") is False:
+        return key, False
+    if isinstance(thinking_val, dict) and _norm(thinking_val.get("type")) == "disabled":
+        return key, False
+    if any(
+        extra.get(k) is False
+        for k in ("enable_thinking", "think", "reasoning", "thinking")
+    ):
+        return key, False
+    raw_effort = reasoning_cfg.get("effort")
+    if not (is_responses and "reasoning" in extra) and isinstance(
+        extra.get("reasoning_effort"), str
+    ):
+        raw_effort = extra["reasoning_effort"]
+    effort = _norm(raw_effort) if isinstance(raw_effort, str) else None
+    if effort is not None and (not effort or effort in _OFF_EFFORTS):
+        return key, False
+    try:
+        state = (_REASONING_STATE.get(provider) or {}).get(key, 0)
+    except TypeError:
+        state = 0
+    if state < 0:
+        return key, False
+    observed, legacy_reasoning = state > 0, cfg.get("reasoning") is True
+    if is_anthropic:
+        has_override = "thinking" in extra
+        src = thinking_val if has_override else cfg.get("anth_thinking_config")
+        if not isinstance(src, dict):
+            return key, False
+        budget = src.get("budget_tokens" if has_override else "budget")
+        kind = _norm(src.get("type"))
+        enabled = (kind == "enabled") if has_override else (not kind)
+        ok = enabled and _norm(src.get("display")) != "omitted"
+        return key, ok and type(budget) is int and budget >= 1024
+    if is_responses:
+        summary_ok = _norm(reasoning_cfg.get("summary")) in {"concise", "detailed"}
+        return key, bool(
+            summary_ok and (effort or reasoning_cfg.get("enabled") is True)
+        )
+    g_cfg = extra.get("google")
+    g_tc = g_cfg.get("thinking_config") if isinstance(g_cfg, dict) else None
+    google_inc = (
+        isinstance(g_tc, dict)
+        and g_tc.get("include_thoughts") is True
+        and _norm(g_tc.get("thinking_budget")) not in {"0", "false"}
+        and _norm(g_tc.get("thinking_level")) not in _OFF_EFFORTS
+    )
+    wire = (
+        google_inc
+        or reasoning_cfg.get("enabled") is True
+        or any(extra.get(k) is True for k in ("enable_thinking", "think"))
+    )
+    ep_fn = getattr(provider, "_get_replay_endpoint", None)
+    base_url = (_norm(ep_fn()) if callable(ep_fn) else "") or _norm(cfg.get("api_base"))
+    if "openrouter" in f"{ptype} {cname.lower()} {base_url}":
+        return key, bool(observed and (legacy_reasoning or wire or effort))
+    if (
+        _norm(cfg.get("provider")) == "google"
+        or "generativelanguage.googleapis.com" in base_url
+    ):
+        return key, google_inc
+    if "api.openai.com" in base_url and "api_version" not in cfg:
+        return key, False
+    m_ov = extra.get("model")
+    model_name = m_ov if isinstance(m_ov, str) and m_ov.strip() else effective_model
+    base_model = re.sub(r"^\[[^\]]+\]\s*", "", _norm(model_name).rsplit("/", 1)[-1])
+    if base_model and _HIDDEN_REASONING_RE.match(base_model):
+        return key, False
+    return key, bool(wire or (observed and (legacy_reasoning or effort)))
+
+
 ToolExecutorResultT = T.TypeVar("ToolExecutorResultT")
 AwaitableResultT = T.TypeVar("AwaitableResultT")
 
@@ -136,6 +400,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
     EMPTY_OUTPUT_RETRY_ATTEMPTS = 3
     EMPTY_OUTPUT_RETRY_WAIT_MIN_S = 1
     EMPTY_OUTPUT_RETRY_WAIT_MAX_S = 4
+    MAX_ZERO_THINKING_RETRIES = 1
     MAX_CONSECUTIVE_TOOL_ARG_ERROR_ROUNDS = 2
     USER_INTERRUPTION_REQUEST = "Stop output."
     USER_INTERRUPTION_MESSAGE = "Output stopped."
@@ -297,6 +562,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         self.req = request
         self._conversation_event_sink = conversation_event_sink
         self._pending_assistant_event: AgentResponse | None = None
+        self._attempt_zero_think_guard: _ZeroThinkStreamGuard | None = None
         self._context_initialized = False
         self.streaming = streaming
         self.llm_compress_instruction = llm_compress_instruction
@@ -610,6 +876,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         partial_usage = None
         error = None
         settled = False
+        suppress_sink_event = False
 
         async def settle() -> None:
             nonlocal settled
@@ -627,7 +894,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 reported_error = RuntimeErrorInfo(
                     code="provider_error", message=final.completion_text
                 )
-            if self._conversation_event_sink is not None:
+            if self._conversation_event_sink is not None and not suppress_sink_event:
                 parts = []
                 if final is not None:
                     self._sanitize_malformed_tool_calls(final)
@@ -718,6 +985,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                 return
             if self._steering_signal.is_set():
                 raise _ModelInterruptedBySteering
+            zt_guard = getattr(self, "_attempt_zero_think_guard", None)
             if supports_streaming:
                 received_any = False
                 try:
@@ -744,18 +1012,35 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                 status = TurnStatus.CANCELLED
                                 break
                             received_any = True
-                            if response.usage is not None:
-                                partial_usage = response.usage
-                            if not response.is_chunk:
-                                final = response
-                                status = (
-                                    TurnStatus.FAILED
-                                    if response.role == "err"
-                                    else TurnStatus.COMPLETED
-                                )
-                                await settle()
-                            if streaming or not response.is_chunk:
-                                yield response
+                            out_items = (
+                                zt_guard.feed(response)
+                                if zt_guard is not None
+                                else (response,)
+                            )
+                            for item in out_items:
+                                if item.usage is not None:
+                                    partial_usage = item.usage
+                                if not item.is_chunk:
+                                    final = item
+                                    status = (
+                                        TurnStatus.FAILED
+                                        if item.role == "err"
+                                        else TurnStatus.COMPLETED
+                                    )
+                                    await settle()
+                                if streaming or not item.is_chunk:
+                                    yield item
+                        if (
+                            zt_guard is not None
+                            and supports_streaming
+                            and status != TurnStatus.CANCELLED
+                            and not self._is_stop_requested()
+                        ):
+                            for item in zt_guard.finish():
+                                if item.usage is not None:
+                                    partial_usage = item.usage
+                                if streaming:
+                                    yield item
                     finally:
                         await self._close_executor(stream)
             if not supports_streaming:
@@ -763,6 +1048,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     self.provider.text_chat(**payload), interrupt_for_steering=True
                 )
                 if response is not None:
+                    if zt_guard is not None:
+                        zt_guard.feed(response, allow_final_promotion=True)
                     final = response
                     status = (
                         TurnStatus.FAILED
@@ -773,6 +1060,11 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     yield response
                 else:
                     status = TurnStatus.CANCELLED
+        except _MissingReasoningOutputError:
+            if not settled:
+                status = TurnStatus.CANCELLED
+                suppress_sink_event = True
+            raise
         except (asyncio.CancelledError, GeneratorExit, _ModelInterruptedBySteering):
             if not settled:
                 status = TurnStatus.CANCELLED
@@ -808,6 +1100,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
             async for response in responses:
                 yield response
 
+    _resolve_zero_think_guard = staticmethod(_resolve_zero_think_guard)
+
     async def _iter_llm_responses_with_fallback(
         self,
         *,
@@ -836,6 +1130,8 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
         succeeded = False
 
         async def wait_before_retry(delay: float) -> None:
+            if delay <= 0:
+                return
             await self._await_or_stop(asyncio.sleep(delay), interrupt_for_steering=True)
 
         try:
@@ -890,20 +1186,79 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                     )
                 self.provider = candidate
                 stream_emitted = False
+                state_key, guard_armed = self._resolve_zero_think_guard(
+                    candidate, effective_model or ""
+                )
+                zero_think_retries = empty_attempts = 0
+                exp_wait = wait_exponential(
+                    multiplier=1,
+                    min=self.EMPTY_OUTPUT_RETRY_WAIT_MIN_S,
+                    max=self.EMPTY_OUTPUT_RETRY_WAIT_MAX_S,
+                )
+
+                def _on_zero_think_collapse() -> bool:
+                    nonlocal zero_think_retries, context_tokens
+                    max_zt = self.MAX_ZERO_THINKING_RETRIES
+                    if zero_think_retries < max_zt and not stream_emitted:
+                        zero_think_retries += 1
+                        action, retry_same = "retry_same_provider", True
+                    else:
+                        _record_reasoning(candidate, state_key, False)
+                        has_fb = False
+                        fb_limits = self._fallback_context_limits
+                        for fb in () if stream_emitted else candidates[idx + 1 :]:
+                            fid = str(fb.provider_config.get("id", "<unknown>"))
+                            raw = fb.provider_config.get("max_context_tokens", 0)
+                            lim = (
+                                raw if type(raw) is int and raw > 0 else 0
+                            ) or fb_limits.get(fid, 0)
+                            if lim > 0 and context_tokens is None:
+                                tc = self.request_context_manager.token_counter
+                                context_tokens = max(
+                                    tc.count_tokens(self.run_context.messages),
+                                    trusted_token_usage,
+                                )
+                            if lim <= 0 or (context_tokens or 0) <= lim:
+                                has_fb = True
+                                break
+                        action = (
+                            "fallback_next_provider" if has_fb else "deliver_degraded"
+                        )
+                        retry_same = False if has_fb else None
+                    logger.warning(
+                        "Zero-thinking collapse detected before output emission "
+                        "(provider=%s, model=%s, attempt=%d/%d, action=%s).",
+                        candidate_id,
+                        effective_model or "<unknown>",
+                        min(zero_think_retries + (0 if retry_same else 1), max_zt + 1),
+                        max_zt + 1,
+                        action,
+                    )
+                    if retry_same is not None:
+                        raise _MissingReasoningOutputError(retry_same=retry_same)
+                    return False
+
+                def _retry_ok(exc: BaseException) -> bool:
+                    if stream_emitted:
+                        return False
+                    if isinstance(exc, _MissingReasoningOutputError):
+                        return exc.retry_same
+                    return (
+                        isinstance(exc, EmptyModelOutputError)
+                        and empty_attempts < self.EMPTY_OUTPUT_RETRY_ATTEMPTS
+                    )
+
                 try:
                     retrying = AsyncRetrying(
                         sleep=wait_before_retry,
-                        retry=retry_if_exception(
-                            lambda exc: (
-                                isinstance(exc, EmptyModelOutputError)
-                                and not stream_emitted
+                        retry=retry_if_exception(_retry_ok),
+                        wait=lambda rs: (
+                            0.0
+                            if rs.outcome
+                            and isinstance(
+                                rs.outcome.exception(), _MissingReasoningOutputError
                             )
-                        ),
-                        stop=stop_after_attempt(self.EMPTY_OUTPUT_RETRY_ATTEMPTS),
-                        wait=wait_exponential(
-                            multiplier=1,
-                            min=self.EMPTY_OUTPUT_RETRY_WAIT_MIN_S,
-                            max=self.EMPTY_OUTPUT_RETRY_WAIT_MAX_S,
+                            else exp_wait(rs)
                         ),
                         reraise=True,
                     )
@@ -913,6 +1268,13 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                             return
                         has_stream_output = False
                         with attempt:
+                            prev_guard = self._attempt_zero_think_guard
+                            self._attempt_zero_think_guard = _ZeroThinkStreamGuard(
+                                candidate,
+                                state_key,
+                                guard_armed,
+                                _on_zero_think_collapse,
+                            )
                             try:
                                 async with aclosing(
                                     self._iter_llm_responses(include_model=is_primary)
@@ -953,6 +1315,7 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     succeeded = not self._is_stop_requested()
                                     return
                             except EmptyModelOutputError:
+                                empty_attempts += 1
                                 if has_stream_output:
                                     logger.warning(
                                         "Chat Model %s returned empty output after streaming started; skipping empty-output retry.",
@@ -962,12 +1325,16 @@ class ToolLoopAgentRunner(BaseAgentRunner[TContext]):
                                     logger.warning(
                                         "Chat Model %s returned empty output on attempt %s/%s.",
                                         candidate_label,
-                                        attempt.retry_state.attempt_number,
+                                        empty_attempts,
                                         self.EMPTY_OUTPUT_RETRY_ATTEMPTS,
                                     )
                                 raise
+                            finally:
+                                self._attempt_zero_think_guard = prev_guard
                         if self._is_stop_requested():
                             return
+                except _MissingReasoningOutputError:
+                    continue
                 except (_ModelInterruptedBySteering, ConversationPersistenceError):
                     raise
                 except Exception as exc:  # noqa: BLE001
