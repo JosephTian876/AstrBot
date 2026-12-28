@@ -86,6 +86,48 @@ class MainAgentBuildResult:
     conversation_events: "ConversationEventWriter | None" = None
 
 
+def _reconcile_prompt_block(system_prompt: str, previous: str, desired: str) -> str:
+    """Update, append, or remove a builder-owned prompt block in place."""
+    if previous == desired:
+        return system_prompt
+    if not previous:
+        if not desired or desired in system_prompt:
+            return system_prompt
+        return f"{system_prompt}\n{desired}\n"
+    if desired:
+        return (
+            system_prompt.replace(previous, desired, 1)
+            if previous in system_prompt
+            else system_prompt
+        )
+    idx = system_prompt.find(previous)
+    if idx == -1:
+        return system_prompt
+    before = system_prompt[:idx]
+    after = system_prompt[idx + len(previous) :]
+    if before.endswith("\n") and after.startswith("\n"):
+        before_trimmed = before[:-1]
+        after_trimmed = after[1:]
+        if (
+            before_trimmed
+            and not before_trimmed.endswith("\n")
+            and after_trimmed
+            and not after_trimmed.startswith("\n")
+        ):
+            return f"{before_trimmed}\n{after_trimmed}"
+        return before_trimmed + after_trimmed
+    if before.endswith("\n"):
+        before_trimmed = before[:-1]
+        if before_trimmed and not before_trimmed.endswith("\n") and after:
+            return before + after
+        return before_trimmed + after
+    if after.startswith("\n"):
+        if not before:
+            return after.lstrip("\n")
+        return before + after
+    return before + after
+
+
 async def build_main_agent(
     *,
     event: AstrMessageEvent,
@@ -190,20 +232,31 @@ async def build_main_agent(
         for tool_type in runtime_tool_types:
             req.func_tool.add_tool(tool_type())
 
+    prompt_before_subagents = req.system_prompt or ""
     if not await subagent.apply_subagents(
         req, plugin_context, event, service=subagents
     ):
         return None
+    subagent_block = ""
+    if isinstance(req.system_prompt, str) and req.system_prompt.startswith(
+        prompt_before_subagents
+    ):
+        added = req.system_prompt[len(prompt_before_subagents) :].strip()
+        if "<subagent_instructions>" in added:
+            subagent_block = added
 
     # Final instructions describe the assembled capabilities and output mode.
+    skills_like_block = ""
     if (
         req.func_tool
-        and req.func_tool.tools
+        and any(getattr(tool, "active", True) for tool in (req.func_tool.tools or ()))
         and config.tool_schema_mode == "skills_like"
     ):
-        req.system_prompt += f"\n{TOOL_CALL_PROMPT_SKILLS_LIKE_MODE}\n"
+        skills_like_block = TOOL_CALL_PROMPT_SKILLS_LIKE_MODE
+        req.system_prompt += f"\n{skills_like_block}\n"
     if event.get_extra("action_type") == "live":
         req.system_prompt += f"\n{LIVE_MODE_SYSTEM_PROMPT}\n"
+    citation_block = search_instructions.strip()
     req.system_prompt += search_instructions
 
     # Final model selection happens after captioning, so only remaining images count.
@@ -253,6 +306,37 @@ async def build_main_agent(
             else None,
         ):
             return None
+        # Reconcile tool-gated system prompt blocks when hooks mutate req.func_tool.
+        active_tool_names = {
+            tool.name
+            for tool in (req.func_tool.tools or () if req.func_tool else ())
+            if getattr(tool, "active", True)
+        }
+        system_prompt = req.system_prompt or ""
+        reconciled = _reconcile_prompt_block(
+            system_prompt,
+            subagent_block,
+            subagent_block if "spawn_agent" in active_tool_names else "",
+        )
+        if config.tool_schema_mode == "skills_like":
+            reconciled = _reconcile_prompt_block(
+                reconciled,
+                skills_like_block,
+                TOOL_CALL_PROMPT_SKILLS_LIKE_MODE if active_tool_names else "",
+            )
+        desired_citation = (
+            web_search.WEB_SEARCH_CITATION_PROMPT
+            if event.get_platform_name() == "webchat"
+            and not web_search.WEB_SEARCH_CITATION_TOOL_NAMES.isdisjoint(
+                active_tool_names
+            )
+            else ""
+        )
+        reconciled = _reconcile_prompt_block(
+            reconciled, citation_block, desired_citation
+        )
+        if reconciled != system_prompt:
+            req.system_prompt = reconciled
         # Hooks may add images; preserve the cache from input preparation.
         await prepare_request_images(
             req,
