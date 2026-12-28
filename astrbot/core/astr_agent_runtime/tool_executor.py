@@ -12,7 +12,7 @@ import mcp
 from astrbot import logger
 from astrbot.core.agent.handoff import HandoffTool
 from astrbot.core.agent.mcp_client import MCPTool
-from astrbot.core.agent.message import Message
+from astrbot.core.agent.message import Message, dump_messages, load_messages
 from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.runtime import get_agent_permissions
 from astrbot.core.agent.tool import FunctionTool, ToolSet
@@ -376,11 +376,16 @@ class FunctionToolExecutor(BaseFunctionToolExecutor[AstrAgentContext]):
             contexts = []
             for dialog in dialogs:
                 try:
-                    contexts.append(
-                        dialog
+                    msg = (
+                        load_messages(dump_messages([dialog], include_temporary=True))[
+                            0
+                        ]
                         if isinstance(dialog, Message)
-                        else Message.model_validate(dialog)
+                        else load_messages([dialog])[0]
                     )
+                    msg._no_save = True
+                    msg._is_begin_dialog = True
+                    contexts.append(msg)
                 except Exception:
                     continue
 

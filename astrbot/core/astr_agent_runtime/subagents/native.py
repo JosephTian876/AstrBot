@@ -10,10 +10,13 @@ from typing import TYPE_CHECKING
 from astrbot.core.agent.input import ImageInput, InputComponent, format_input_content
 from astrbot.core.agent.mcp_client import MCPTool
 from astrbot.core.agent.message import (
+    BEGIN_DIALOGS_SYSTEM_INSTRUCTION,
+    BEGIN_DIALOGS_SYSTEM_TAG,
     ContentPart,
     ImageURLPart,
     Message,
     TextPart,
+    build_begin_dialogs_boundary,
     dump_messages,
     load_messages,
 )
@@ -167,9 +170,15 @@ async def open_native_child(
             token_usage=token_usage,
             initial_dialogs=load_messages(
                 [
-                    {**item.model_dump(), "_no_save": item._no_save}
-                    if isinstance(item, Message)
-                    else copy.deepcopy(item)
+                    {
+                        **(
+                            dump_messages([item], include_temporary=True)[0]
+                            if isinstance(item, Message)
+                            else copy.deepcopy(item)
+                        ),
+                        "_no_save": True,
+                        "_is_begin_dialog": True,
+                    }
                     for item in dialogs
                 ]
             ),
@@ -257,7 +266,17 @@ async def run_native_child(
         if sequence == 1
         else Message(role="user", content=format_input_content(request.content))
     )
-    prior_history = conversation.messages or conversation.initial_dialogs
+    using_initial_dialogs = not conversation.messages and bool(
+        conversation.initial_dialogs
+    )
+    prior_history = (
+        [
+            *conversation.initial_dialogs,
+            *load_messages(build_begin_dialogs_boundary(conversation.initial_dialogs)),
+        ]
+        if using_initial_dialogs
+        else conversation.messages
+    )
 
     manager = caller.context.get_llm_tool_manager()
     plugin_tools = request.tools
@@ -355,6 +374,10 @@ async def run_native_child(
         "persona",
         f"<persona_instructions>\n{conversation.instructions}\n</persona_instructions>\n",
     )
+    if using_initial_dialogs and BEGIN_DIALOGS_SYSTEM_TAG not in (
+        req.system_prompt or ""
+    ):
+        req._set_core_section("begin_dialogs", BEGIN_DIALOGS_SYSTEM_INSTRUCTION)
     await apply_skills(
         req,
         config.get("provider_settings", {}),

@@ -51,15 +51,17 @@ class ContextCompressor(Protocol):
         ...
 
 
-def _extract_system_messages(messages: list[Message]) -> list[Message]:
-    """Return the leading system messages from a message list."""
-    result = []
-    for msg in messages:
-        if msg.role == "system":
-            result.append(msg)
-        else:
-            break
-    return result
+def _extract_leading_static_prefix(
+    messages: list[Message],
+) -> tuple[list[Message], list[Message], list[Message]]:
+    """Split leading system messages and static begin_dialogs from live history."""
+    sys_end = 0
+    while sys_end < len(messages) and messages[sys_end].role == "system":
+        sys_end += 1
+    bd_end = sys_end
+    while bd_end < len(messages) and messages[bd_end]._is_begin_dialog:
+        bd_end += 1
+    return messages[:sys_end], messages[sys_end:bd_end], messages[bd_end:]
 
 
 class LLMSummaryCompressor:
@@ -173,34 +175,42 @@ class LLMSummaryCompressor:
         """
         from .round_utils import split_into_rounds
 
-        rounds = split_into_rounds(messages)
+        if not messages:
+            return messages
+
+        leading_system, leading_begin_dialogs, live_messages = (
+            _extract_leading_static_prefix(messages)
+        )
+        if not live_messages:
+            return messages
+
+        working_messages = [*leading_system, *live_messages]
+        rounds = split_into_rounds(working_messages)
         message_rounds = [
             [seg for seg in rnd if isinstance(seg, Message)] for rnd in rounds
         ]
-        total_tokens = self.token_counter.count_tokens(messages)
+        total_tokens = self.token_counter.count_tokens(working_messages)
         old_rounds, recent_rounds = self._split_recent_rounds_by_token_ratio(
             message_rounds,
             total_tokens,
         )
 
-        if not messages:
-            return messages
         trailing = next(
             (
                 m
-                for m in reversed(messages)
+                for m in reversed(working_messages)
                 if not (m.role == "user" and m._turn_continuation)
             ),
-            messages[-1],
+            working_messages[-1],
         )
         is_tool_loop = trailing.role == "tool" or (
             trailing.role == "assistant" and bool(trailing.tool_calls)
         )
         if (
-            (messages[-1].role == "user" or is_tool_loop)
+            (working_messages[-1].role == "user" or is_tool_loop)
             and old_rounds
             and old_rounds[-1]
-            and old_rounds[-1][-1] is messages[-1]
+            and old_rounds[-1][-1] is working_messages[-1]
         ):
             old_rounds, recent_rounds = (
                 old_rounds[:-1],
@@ -208,7 +218,11 @@ class LLMSummaryCompressor:
             )
 
         def _has_summarizable(rnds: list[list[Message]]) -> bool:
-            return any(m.role != "system" and not m._no_save for r in rnds for m in r)
+            return any(
+                m.role != "system" and not m._no_save and not m._is_begin_dialog
+                for r in rnds
+                for m in r
+            )
 
         if not _has_summarizable(old_rounds) and len(recent_rounds) > 1:
             old_rounds, recent_rounds = (
@@ -217,7 +231,11 @@ class LLMSummaryCompressor:
             )
 
         if not _has_summarizable(old_rounds):
-            if recent_rounds and messages[-1].role == "user" and not is_tool_loop:
+            if (
+                recent_rounds
+                and working_messages[-1].role == "user"
+                and not is_tool_loop
+            ):
                 return messages
             active = recent_rounds[-1] if is_tool_loop and recent_rounds else []
             tail_start = next(
@@ -240,7 +258,10 @@ class LLMSummaryCompressor:
                 )
             ]
             if keep and any(
-                m.role not in {"user", "system"} and not m._no_save for m in prefix
+                m.role not in {"user", "system"}
+                and not m._no_save
+                and not m._is_begin_dialog
+                for m in prefix
             ):
                 old_rounds, recent_rounds = (
                     [*old_rounds, prefix],
@@ -264,7 +285,11 @@ class LLMSummaryCompressor:
         summary_contexts = [
             Message.model_validate(item)
             for item in dump_messages(
-                [message for message in summary_contexts if not message._no_save]
+                [
+                    message
+                    for message in summary_contexts
+                    if not message._no_save and not message._is_begin_dialog
+                ]
             )
         ]
         if not summary_contexts:
@@ -347,8 +372,8 @@ class LLMSummaryCompressor:
                         "Summary response was not acknowledged"
                     ) from exc
 
-        # Build result: system messages + summary pair + recent rounds
-        result = _extract_system_messages(messages)
+        # Build result: system messages + static begin_dialogs + summary pair + recent rounds
+        result = [*leading_system, *leading_begin_dialogs]
 
         result.append(
             Message(

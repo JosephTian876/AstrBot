@@ -82,7 +82,11 @@ class NativeAgentSession(AgentSession):
                 if messages and messages[0].role == "system":
                     messages = messages[1:]
                 memory.messages = dump_messages(
-                    [message for message in messages if not message._no_save]
+                    [
+                        message
+                        for message in messages
+                        if not message._no_save and not message._is_begin_dialog
+                    ]
                 )
             return result
         finally:

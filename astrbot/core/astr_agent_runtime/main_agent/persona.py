@@ -5,6 +5,11 @@ from __future__ import annotations
 import copy
 
 from astrbot.core import logger
+from astrbot.core.agent.message import (
+    BEGIN_DIALOGS_SYSTEM_INSTRUCTION,
+    BEGIN_DIALOGS_SYSTEM_TAG,
+    build_begin_dialogs_boundary,
+)
 from astrbot.core.agent.tool import ToolSet
 from astrbot.core.persona_error_reply import (
     extract_persona_custom_error_message_from_persona,
@@ -133,7 +138,12 @@ async def apply_persona(
                 f"\n<persona_instructions>\n{prompt}\n</persona_instructions>\n",
             )
         if begin_dialogs := copy.deepcopy(persona.get("_begin_dialogs_processed")):
-            req.contexts[:0] = begin_dialogs
+            if BEGIN_DIALOGS_SYSTEM_TAG not in (req.system_prompt or ""):
+                req._set_core_section("begin_dialogs", BEGIN_DIALOGS_SYSTEM_INSTRUCTION)
+            req.contexts[:0] = [
+                *begin_dialogs,
+                *build_begin_dialogs_boundary(begin_dialogs),
+            ]
     elif (
         use_webchat_special_default
         and event.get_extra("enable_default_system_prompt") is not False

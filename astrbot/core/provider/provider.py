@@ -33,6 +33,10 @@ Providers: TypeAlias = Union[
     "DecisionProvider",
 ]
 
+_INTERNAL_MESSAGE_KEYS: frozenset[str] = frozenset(
+    {"_no_save", "_turn_continuation", "_is_begin_dialog"}
+)
+
 
 def normalize_replay_endpoint(endpoint: str | None) -> str:
     """Normalize an endpoint URL into a secret-free replay scope string.
@@ -324,7 +328,7 @@ class Provider(AbstractProvider):
         poped = 0
         indexs_to_pop = []
         for idx, record in enumerate(context):
-            if record["role"] == "system":
+            if record["role"] == "system" or record.get("_is_begin_dialog"):
                 continue
             indexs_to_pop.append(idx)
             poped += 1
@@ -345,9 +349,13 @@ class Provider(AbstractProvider):
         for message in messages:
             if isinstance(message, Message):
                 dicts.append(message.model_dump())
-            elif "_turn_continuation" in message:
+            elif any(key in message for key in _INTERNAL_MESSAGE_KEYS):
                 dicts.append(
-                    {k: v for k, v in message.items() if k != "_turn_continuation"}
+                    {
+                        k: v
+                        for k, v in message.items()
+                        if k not in _INTERNAL_MESSAGE_KEYS
+                    }
                 )
             else:
                 dicts.append(message)
