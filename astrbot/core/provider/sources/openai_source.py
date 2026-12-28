@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 import inspect
 import json
 import random
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
 from typing import Any, Literal
@@ -56,6 +58,8 @@ from ..register import register_provider_adapter
 from .chat_request import chat_request
 from .request_retry import retry_provider_request
 
+_THOUGHT_SIG_LOCK_INIT = threading.Lock()
+
 
 @register_provider_adapter(
     "openai_chat_completion",
@@ -66,6 +70,25 @@ class ProviderOpenAIOfficial(Provider):
     _EMPTY_OBJECT_PROPERTIES_ERROR_PATTERNS = (
         "should be non-empty for object type",
         "must be non-empty for object type",
+    )
+    _MAX_INVALIDATED_THOUGHT_SIGNATURES = 4096
+    _THOUGHT_SIGNATURE_KEYS = frozenset({"thought_signature", "thoughtSignature"})
+    _THOUGHT_SIG_ERROR_RE = re.compile(r"thought[\s_]?signature", re.IGNORECASE)
+    _THOUGHT_SIG_ENVELOPE_RE = re.compile(
+        r"\b(?:invalid[\s_](?:request(?:[\s_]error)?|argument|params?|parameter)|bad[\s_]request)\b",
+        re.IGNORECASE,
+    )
+    _THOUGHT_SIG_MISSING_RE = re.compile(
+        r"\b(?:missing|required|must\s+(?:include|provide|not\s+be\s+empty)|not\s+provided|absent|cannot\s+be\s+empty|empty\s+thought|thought\s+signature\s+is\s+empty)\b",
+        re.IGNORECASE,
+    )
+    _THOUGHT_SIG_CORRUPT_RE = re.compile(
+        r"\b(?:corrupt\w*|malformed|mismatch\w*|decod\w*|decrypt\w*|(?:unable\s+to|failed\s+to|cannot|could\s+not)\s+(?:be\s+)?verif\w*|verification\s+failed|(?:invalid|illegal)\s+base64)\b",
+        re.IGNORECASE,
+    )
+    _THOUGHT_SIG_INVALID_RE = re.compile(
+        r"\b(?:invalid\s+(?:thought|signature)|bad\s+(?:thought|signature)|(?:thought\s+)?signature\s+(?:is\s+)?(?:invalid|not\s+valid)|expired|unknown\s+field|unrecognized|unsupported|extra\s+inputs\s+are\s+not\s+permitted|additional\s+properties\s+are\s+not\s+allowed)\b",
+        re.IGNORECASE,
     )
 
     @classmethod
@@ -113,6 +136,8 @@ class ProviderOpenAIOfficial(Provider):
         _append_candidate(str(error))
 
         body = getattr(error, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            body = body[0]
         if isinstance(body, dict):
             err_obj = body.get("error")
             body_text = ProviderOpenAIOfficial._safe_json_dump(
@@ -120,7 +145,7 @@ class ProviderOpenAIOfficial(Provider):
             )
             _append_candidate(body_text)
             if isinstance(err_obj, dict):
-                for field in ("message", "type", "code", "param"):
+                for field in ("message", "type", "code", "param", "status"):
                     value = err_obj.get(field)
                     if value is not None:
                         _append_candidate(value)
@@ -192,6 +217,26 @@ class ProviderOpenAIOfficial(Provider):
         if "download attachment" in error_text and "404" in error_text:
             return True
         return False
+
+    @staticmethod
+    def _extract_http_status_code(exc: Exception) -> int | None:
+        """Extract an integer HTTP status code from an SDK or transport error."""
+        for attr in ("status_code", "status", "code"):
+            value = getattr(exc, attr, None)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        response = getattr(exc, "response", None)
+        resp_status = getattr(response, "status_code", None)
+        if isinstance(resp_status, int) and not isinstance(resp_status, bool):
+            return resp_status
+        body = getattr(exc, "body", None)
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            body = body[0]
+        err_obj = body.get("error") if isinstance(body, dict) else None
+        err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+        if isinstance(err_code, int) and not isinstance(err_code, bool):
+            return err_code
+        return None
 
     @asynccontextmanager
     async def _open_chat_request(
@@ -275,27 +320,7 @@ class ProviderOpenAIOfficial(Provider):
                     raise
                 # Only match HTTP 400 responses whose body indicates legacy
                 # Gemini OpenAPI 3.0 rejection of empty OBJECT properties.
-                status_code: int | None = None
-                for attr in ("status_code", "status", "code"):
-                    value = getattr(exc, attr, None)
-                    if isinstance(value, int) and not isinstance(value, bool):
-                        status_code = value
-                        break
-                if status_code is None:
-                    response = getattr(exc, "response", None)
-                    resp_status = getattr(response, "status_code", None)
-                    if isinstance(resp_status, int) and not isinstance(
-                        resp_status, bool
-                    ):
-                        status_code = resp_status
-                if status_code is None:
-                    body = getattr(exc, "body", None)
-                    err_obj = body.get("error") if isinstance(body, dict) else None
-                    err_code = (
-                        err_obj.get("code") if isinstance(err_obj, dict) else None
-                    )
-                    if isinstance(err_code, int) and not isinstance(err_code, bool):
-                        status_code = err_code
+                status_code = self._extract_http_status_code(exc)
                 if status_code != 400 or not any(
                     pattern in candidate.lower()
                     for candidate in self._extract_error_text_candidates(exc)
@@ -583,6 +608,202 @@ class ProviderOpenAIOfficial(Provider):
             (getattr(self, "provider_config", None) or {}).get("api_base")
             or "https://api.openai.com/v1"
         )
+
+    @staticmethod
+    def _thought_signature_digest(signature: str) -> str:
+        return hashlib.sha256(
+            signature.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()[:32]
+
+    def _get_thought_sig_cache_lock(self) -> threading.Lock:
+        lock = getattr(self, "_invalidated_thought_signatures_lock", None)
+        if lock is None:
+            with _THOUGHT_SIG_LOCK_INIT:
+                lock = getattr(self, "_invalidated_thought_signatures_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._invalidated_thought_signatures_lock = lock
+        return lock
+
+    def _is_thought_signature_invalidated(
+        self, replay_origin: str, signature: str
+    ) -> bool:
+        if not isinstance(signature, str) or not signature:
+            return False
+        cache = getattr(self, "_invalidated_thought_signatures", None)
+        if not cache:
+            return False
+        key = (replay_origin, self._thought_signature_digest(signature))
+        with self._get_thought_sig_cache_lock():
+            cache = getattr(self, "_invalidated_thought_signatures", None)
+            if not cache or key not in cache:
+                return False
+            cache.move_to_end(key)
+            return True
+
+    def _mark_thought_signatures_invalidated(
+        self, replay_origin: str, signatures: list[str]
+    ) -> None:
+        if not signatures:
+            return
+        with self._get_thought_sig_cache_lock():
+            cache = getattr(self, "_invalidated_thought_signatures", None)
+            if cache is None:
+                cache = OrderedDict()
+                self._invalidated_thought_signatures = cache
+            for sig in signatures:
+                if not isinstance(sig, str) or not sig:
+                    continue
+                key = (replay_origin, self._thought_signature_digest(sig))
+                if key in cache:
+                    cache.move_to_end(key)
+                    continue
+                if len(cache) >= self._MAX_INVALIDATED_THOUGHT_SIGNATURES:
+                    cache.popitem(last=False)
+                cache[key] = None
+
+    def _resolve_request_replay_context(
+        self, payloads: dict[str, Any]
+    ) -> tuple[str, bool, str]:
+        raw_extra = (getattr(self, "provider_config", None) or {}).get(
+            "custom_extra_body"
+        )
+        extra_body = dict(raw_extra) if isinstance(raw_extra, dict) else None
+        if extra_body is not None:
+            self._unwrap_nested_extra_body(extra_body)
+        effective_model = self._resolve_replay_model(
+            payloads.get("model"), extra_body=extra_body
+        )
+        model = effective_model.lower()
+        replay_origin = self.get_replay_origin(
+            model=effective_model, extra_body=extra_body
+        )
+        return model, "gemini" in model, replay_origin
+
+    def _is_thought_signature_error(self, error: Exception) -> bool:
+        """Return True when upstream rejected an existing thought signature with HTTP 400/422."""
+        status_code = self._extract_http_status_code(error)
+        if status_code not in (400, 422):
+            return False
+        combined = " ".join(
+            candidate.lower()
+            for candidate in self._extract_error_text_candidates(error)
+        )
+        if not self._THOUGHT_SIG_ERROR_RE.search(combined):
+            return False
+        # Normalize separators and strip generic error envelope tokens so
+        # INVALID_ARGUMENT / invalid_request_error never masquerades as a
+        # corrupted signature when a signature is merely missing or required.
+        normalized = re.sub(r"[\"'`_]+", " ", combined)
+        normalized = normalized.replace("thoughtsignature", "thought signature")
+        normalized = self._THOUGHT_SIG_ENVELOPE_RE.sub(" ", normalized)
+        normalized = re.sub(r"\s+", " ", normalized)
+        if self._THOUGHT_SIG_MISSING_RE.search(
+            normalized
+        ) and not self._THOUGHT_SIG_CORRUPT_RE.search(normalized):
+            return False
+        return bool(
+            self._THOUGHT_SIG_CORRUPT_RE.search(normalized)
+            or self._THOUGHT_SIG_INVALID_RE.search(normalized)
+        )
+
+    def _strip_rejected_thought_signatures(
+        self, payloads: dict[str, Any]
+    ) -> tuple[list[Any] | None, list[str]]:
+        """Strip rejected thought signatures from payloads['messages'] without mutating caller dicts.
+
+        Prefers stripping historical turns (<= last user message) while preserving
+        active-turn signatures; falls back to stripping all signatures if no
+        historical signatures were present.
+        """
+        messages = payloads.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return None, []
+
+        last_user_index = max(
+            (
+                idx
+                for idx, msg in enumerate(messages)
+                if isinstance(msg, dict) and msg.get("role") == "user"
+            ),
+            default=-1,
+        )
+
+        def _strip_pass(max_index: int) -> tuple[list[Any], list[str]]:
+            stripped: list[str] = []
+            updated: list[Any] = list(messages)
+            google_drop = (
+                *self._THOUGHT_SIGNATURE_KEYS,
+                "replay_origin",
+                "server_parts",
+            )
+            for idx, msg in enumerate(messages):
+                if (
+                    idx > max_index
+                    or not isinstance(msg, dict)
+                    or msg.get("role") != "assistant"
+                    or not isinstance(msg.get("tool_calls"), list)
+                ):
+                    continue
+                new_tcs: list[Any] | None = None
+                for tc_idx, tc in enumerate(msg["tool_calls"]):
+                    if not isinstance(tc, dict) or not isinstance(
+                        tc.get("extra_content"), dict
+                    ):
+                        continue
+                    new_extra = dict(tc["extra_content"])
+                    sigs: list[str] = []
+                    changed = False
+                    google_extra = new_extra.get("google")
+                    if isinstance(google_extra, dict):
+                        new_google = dict(google_extra)
+                        for key in google_drop:
+                            if key in new_google:
+                                val = new_google.pop(key)
+                                if (
+                                    key in self._THOUGHT_SIGNATURE_KEYS
+                                    and isinstance(val, str)
+                                    and val
+                                ):
+                                    sigs.append(val)
+                                changed = True
+                        if new_google:
+                            new_extra["google"] = new_google
+                        else:
+                            new_extra.pop("google", None)
+                            changed = True
+                    top_stripped = False
+                    for key in self._THOUGHT_SIGNATURE_KEYS:
+                        if key in new_extra:
+                            val = new_extra.pop(key)
+                            if isinstance(val, str) and val:
+                                sigs.append(val)
+                            top_stripped = changed = True
+                    if top_stripped:
+                        new_extra.pop("replay_origin", None)
+                    if changed:
+                        if new_tcs is None:
+                            new_tcs = list(msg["tool_calls"])
+                        new_tc = dict(tc)
+                        if new_extra:
+                            new_tc["extra_content"] = new_extra
+                        else:
+                            new_tc.pop("extra_content", None)
+                        new_tcs[tc_idx] = new_tc
+                        stripped.extend(sigs)
+                if new_tcs is not None:
+                    updated[idx] = {**msg, "tool_calls": new_tcs}
+            return updated, stripped
+
+        if last_user_index >= 0:
+            updated_messages, stripped_sigs = _strip_pass(last_user_index)
+            if stripped_sigs:
+                return updated_messages, stripped_sigs
+
+        updated_messages, stripped_sigs = _strip_pass(len(messages) - 1)
+        if not stripped_sigs:
+            return None, []
+        return updated_messages, stripped_sigs
 
     def _ollama_disable_thinking_enabled(self) -> bool:
         value = self.provider_config.get("ollama_disable_thinking", False)
@@ -1360,17 +1581,22 @@ class ProviderOpenAIOfficial(Provider):
                     # Preserve extra tool-call metadata such as thought signatures.
                     extra_content = getattr(tool_call, "extra_content", None)
                     if extra_content is not None:
-                        if isinstance(extra_content, dict) and isinstance(
-                            extra_content.get("google"), dict
-                        ):
-                            origin = replay_origin or self.get_replay_origin()
-                            extra_content = {
-                                **extra_content,
-                                "google": {
-                                    **extra_content["google"],
-                                    "replay_origin": origin,
-                                },
-                            }
+                        if isinstance(extra_content, dict):
+                            has_google = isinstance(extra_content.get("google"), dict)
+                            has_top_sig = any(
+                                key in extra_content
+                                for key in self._THOUGHT_SIGNATURE_KEYS
+                            )
+                            if has_google or has_top_sig:
+                                origin = replay_origin or self.get_replay_origin()
+                                extra_content = dict(extra_content)
+                                if has_google:
+                                    extra_content["google"] = {
+                                        **extra_content["google"],
+                                        "replay_origin": origin,
+                                    }
+                                if has_top_sig:
+                                    extra_content["replay_origin"] = origin
                         tool_call_extra_content_dict[tool_call.id] = extra_content
 
             if (tool_call_errors or llm_response.is_truncated) and has_ambiguous_ids:
@@ -1461,26 +1687,7 @@ class ProviderOpenAIOfficial(Provider):
 
     def _finally_convert_payload(self, payloads: dict) -> None:
         """Finally convert the payload. Such as think part conversion, tool inject."""
-        raw_custom_extra_body = (getattr(self, "provider_config", None) or {}).get(
-            "custom_extra_body"
-        )
-        extra_body = (
-            dict(raw_custom_extra_body)
-            if isinstance(raw_custom_extra_body, dict)
-            else None
-        )
-        if extra_body is not None:
-            self._unwrap_nested_extra_body(extra_body)
-        effective_model = self._resolve_replay_model(
-            payloads.get("model"),
-            extra_body=extra_body,
-        )
-        model = effective_model.lower()
-        is_gemini = "gemini" in model
-        replay_origin = self.get_replay_origin(
-            model=effective_model,
-            extra_body=extra_body,
-        )
+        model, is_gemini, replay_origin = self._resolve_request_replay_context(payloads)
         _deepseek_v4_markers = ("deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4")
         is_deepseek_v4_reasoning = (
             any(marker in model for marker in _deepseek_v4_markers)
@@ -1507,16 +1714,24 @@ class ProviderOpenAIOfficial(Provider):
                     if not isinstance(tc, dict):
                         continue
                     extra_content = tc.get("extra_content")
-                    if (
-                        not isinstance(extra_content, dict)
-                        or "google" not in extra_content
-                    ):
+                    if not isinstance(extra_content, dict):
+                        continue
+                    has_google = "google" in extra_content
+                    has_top_sig = any(
+                        key in extra_content for key in self._THOUGHT_SIGNATURE_KEYS
+                    )
+                    has_top_origin = "replay_origin" in extra_content
+                    if not has_google and not has_top_sig and not has_top_origin:
                         continue
                     if new_tool_calls is None:
                         new_tool_calls = list(message["tool_calls"])
                     google_extra = extra_content.get("google")
                     new_extra = {
-                        k: v for k, v in extra_content.items() if k != "google"
+                        k: v
+                        for k, v in extra_content.items()
+                        if k != "google"
+                        and k != "replay_origin"
+                        and k not in self._THOUGHT_SIGNATURE_KEYS
                     }
                     if (
                         is_gemini
@@ -1527,9 +1742,27 @@ class ProviderOpenAIOfficial(Provider):
                             k: v
                             for k, v in google_extra.items()
                             if k not in {"replay_origin", "server_parts"}
+                            and not (
+                                k in self._THOUGHT_SIGNATURE_KEYS
+                                and isinstance(v, str)
+                                and self._is_thought_signature_invalidated(
+                                    replay_origin, v
+                                )
+                            )
                         }
                         if clean_google:
                             new_extra["google"] = clean_google
+                    if is_gemini and has_top_sig:
+                        top_origin = extra_content.get("replay_origin")
+                        if top_origin == replay_origin:
+                            for key in self._THOUGHT_SIGNATURE_KEYS:
+                                if key in extra_content and not (
+                                    isinstance(extra_content[key], str)
+                                    and self._is_thought_signature_invalidated(
+                                        replay_origin, extra_content[key]
+                                    )
+                                ):
+                                    new_extra[key] = extra_content[key]
                     new_tc = dict(tc)
                     if new_extra:
                         new_tc["extra_content"] = new_extra
@@ -1605,6 +1838,31 @@ class ProviderOpenAIOfficial(Provider):
         # An overflow message can mention tool support or token counts containing "429".
         if "context length" in str(e).lower():
             raise e
+        if self._is_thought_signature_error(e):
+            updated_messages, stripped_sigs = self._strip_rejected_thought_signatures(
+                payloads
+            )
+            if updated_messages is None or not stripped_sigs:
+                raise e
+            _, _, replay_origin = self._resolve_request_replay_context(payloads)
+            self._mark_thought_signatures_invalidated(replay_origin, stripped_sigs)
+            payloads["messages"] = updated_messages
+            logger.warning(
+                "Provider %s rejected %d tool-call thought signature(s) "
+                "(HTTP %s); stripped and retrying.",
+                self.provider_config.get("id") or self.get_model(),
+                len(stripped_sigs),
+                self._extract_http_status_code(e),
+            )
+            return (
+                False,
+                chosen_key,
+                available_api_keys,
+                payloads,
+                updated_messages,
+                func_tool,
+                image_fallback_used,
+            )
         if "429" in str(e):
             logger.warning(
                 f"API 调用过于频繁，尝试使用其他 Key 重试。当前 Key: {chosen_key[:12]}",

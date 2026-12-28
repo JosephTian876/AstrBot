@@ -3300,6 +3300,7 @@ async def test_openai_handle_api_error_reraises_parser_errors(err):
     finally:
         await provider.terminate()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True], ids=["standard", "stream"])
 @pytest.mark.parametrize(
@@ -3344,6 +3345,7 @@ async def test_openrouter_anthropic_cache_control_overrides(
         captured.update(kwargs)
         base = {"id": "or-1", "created": 0, "model": kwargs["model"]}
         if streaming:
+
             async def _stream():
                 yield ChatCompletionChunk.model_validate(
                     {
@@ -3394,3 +3396,120 @@ async def test_openrouter_anthropic_cache_control_overrides(
         assert "cache_control" not in extra_body
     else:
         assert extra_body.get("cache_control") == expected_cache
+
+
+@pytest.mark.asyncio
+async def test_thought_signature_error_classification_and_recovery():
+    """Classify 400/422 signature rejections and preserve healthy top-level sigs."""
+    from openai import BadRequestError
+
+    p = _make_provider({"model": "gemini-2.5-pro"})
+    non_gem = _make_provider({"model": "gpt-4o"})
+    req = httpx.Request("POST", "https://example.com/v1/chat/completions")
+    fn = {"name": "lookup", "arguments": "{}"}
+
+    def _err(code: int, msg: str, body: object = None) -> BadRequestError:
+        return BadRequestError(
+            msg, response=httpx.Response(code, request=req), body=body
+        )
+
+    def _m(role: str, extra: dict | None = None, cid: str = "c1") -> dict:
+        if extra is None:
+            return {"role": role, "content": "x"}
+        tc = {"id": cid, "type": "function", "function": fn, "extra_content": extra}
+        return {"role": role, "content": None, "tool_calls": [tc]}
+
+    def _ex(pl: dict, idx: int) -> object:
+        return pl["messages"][idx]["tool_calls"][0].get("extra_content")
+
+    try:
+        miss = "Function call is missing a thought_signature. This is required."
+        ge = [{"error": {"code": 400, "message": miss, "status": "INVALID_ARGUMENT"}}]
+        assert not p._is_thought_signature_error(_err(400, "m", ge))
+        for msg in ("thought_signature is required", "must include thought_signature"):
+            b = {"error": {"message": msg, "type": "invalid_request_error"}}
+            assert not p._is_thought_signature_error(_err(400, msg, b))
+        assert not p._is_thought_signature_error(
+            RuntimeError("Corrupted thought signature.")
+        )
+        assert not p._is_thought_signature_error(
+            _err(500, "Corrupted thought signature.")
+        )
+        for c, m in (
+            (400, "Corrupted thought signature."),
+            (400, "Malformed thought_signature"),
+            (422, "Invalid thought signature"),
+            (400, "Unable to verify thought signature"),
+        ):
+            b = [{"error": {"code": c, "message": m, "status": "INVALID_ARGUMENT"}}]
+            assert p._is_thought_signature_error(_err(c, m, b))
+
+        origin = p.get_replay_origin(model="gemini-2.5-pro")
+        other = p.get_replay_origin(model="gemini-2.5-flash")
+        tc_ns = SimpleNamespace(
+            id="c0",
+            type="function",
+            function=SimpleNamespace(**fn),
+            extra_content={"thought_signature": "top"},
+        )
+        msg_ns = SimpleNamespace(
+            content=None, reasoning_content=None, tool_calls=[tc_ns]
+        )
+        choice = SimpleNamespace(finish_reason="tool_calls", message=msg_ns)
+        comp = SimpleNamespace(id="c1", usage=None, choices=[choice])
+        parsed = await p._parse_openai_completion(comp, ToolSet(), replay_origin=origin)
+        assert parsed.tools_call_extra_content["c0"] == {
+            "thought_signature": "top",
+            "replay_origin": origin,
+        }
+
+        h_ex = {"thought_signature": "bad\ud800", "replay_origin": origin, "v": 1}
+        a_ex = {"google": {"thought_signature": "act", "g": 1, "replay_origin": origin}}
+        history = [
+            _m("user"),
+            _m("assistant", h_ex, "c1"),
+            {"role": "tool", "tool_call_id": "c1", "content": "{}"},
+            _m("assistant", {"thoughtSignature": "old", "replay_origin": other}, "c2"),
+            _m("assistant", {"thought_signature": "unstamped", "v": 2}, "c2u"),
+            _m("user"),
+            _m("assistant", a_ex, "c3"),
+            {"role": "tool", "tool_call_id": "c3", "content": "{}"},
+        ]
+        ng_pl, _ = await non_gem._prepare_chat_payload(
+            prompt=None, contexts=history, model="gpt-4o"
+        )
+        assert _ex(ng_pl, 1) == {"v": 1}
+
+        pl, ctx = await p._prepare_chat_payload(
+            prompt=None, contexts=history, model="gemini-2.5-pro"
+        )
+        assert _ex(pl, 1) == {"thought_signature": "bad\ud800", "v": 1}
+        assert _ex(pl, 3) is None
+        assert _ex(pl, 4) == {"v": 2}
+        assert p._get_thought_sig_cache_lock() is p._get_thought_sig_cache_lock()
+
+        bad = _err(400, "Corrupted thought signature.")
+        kw = {
+            "func_tool": None,
+            "chosen_key": "k",
+            "available_api_keys": ["k"],
+            "max_retries": 5,
+        }
+        _, _, _, pl, ctx, _, _ = await p._handle_api_error(
+            bad, payloads=pl, context_query=ctx, retry_cnt=0, **kw
+        )
+        assert _ex(pl, 1) == {"v": 1}
+        assert _ex(pl, 6) == {"google": {"thought_signature": "act", "g": 1}}
+        _, _, _, pl, ctx, _, _ = await p._handle_api_error(
+            bad, payloads=pl, context_query=ctx, retry_cnt=1, **kw
+        )
+        assert _ex(pl, 6) == {"google": {"g": 1}}
+
+        t2, _ = await p._prepare_chat_payload(
+            prompt=None, contexts=history, model="gemini-2.5-pro"
+        )
+        assert _ex(t2, 1) == {"v": 1}
+        assert _ex(t2, 6) == {"google": {"g": 1}}
+    finally:
+        await p.terminate()
+        await non_gem.terminate()
